@@ -1,0 +1,8 @@
+.build/
+build/
+.DS_Store
+.claude/
+*.p12
+*.pem
+*.key
+.env*

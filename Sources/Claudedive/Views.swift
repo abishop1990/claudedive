@@ -1,0 +1,274 @@
+import AppKit
+import ClaudediveCore
+import SwiftUI
+
+final class PanelModel: ObservableObject {
+    @Published var lines: [Line] = []
+    @Published var draft = ""
+    @Published var running = false
+    @Published var listening = false
+    @Published var hearing = ""
+    @Published var activity = ""
+    @Published var reply = ""
+    @Published var approval: String?
+    @Published var missing: [String] = []
+    @Published var expanded = true
+    @Published var paused = false
+    @Published var textSize: Double = 17
+    /// Showing a conversation from before the last restart.
+    @Published var resumed = false
+    @Published var historyHeight: CGFloat = 460
+    @Published var hasMarks = false
+    @Published var model = "claude-opus-5-6"
+    @Published var effort = "low"
+
+    var submit: () -> Void = {}
+    var stop: () -> Void = {}
+    var toggleMic: () -> Void = {}
+    var answer: (Bool) -> Void = { _ in }
+    var settingsChanged: () -> Void = {}
+    var grant: () -> Void = {}
+    var clearMarks: () -> Void = {}
+    var close: () -> Void = {}
+    var startFresh: () -> Void = {}
+    var resized: (CGFloat) -> Void = { _ in }
+
+    var status: String {
+        if approval != nil { return "Needs your OK" }
+        if paused { return "Paused while you use the Mac" }
+        if !hearing.isEmpty { return hearing }
+        if running { return activity.isEmpty ? "Thinking…" : activity }
+        return listening ? "Listening…" : "Ready"
+    }
+}
+
+/// Deep water: the app's own palette.
+enum Theme {
+    static let tide = Color(red: 0.16, green: 0.55, blue: 0.62)
+    static let coral = Color(red: 0.91, green: 0.42, blue: 0.32)
+}
+
+/// The bar at the top of the screen: status, conversation, approvals and the message field.
+struct PanelView: View {
+    static let width: CGFloat = 760
+    static let textSizes: [(String, Double)] = [("Small", 14), ("Medium", 17), ("Large", 20), ("Extra large", 24)]
+    @ObservedObject var model: PanelModel
+
+    private var size: CGFloat { model.textSize }
+    private var body_: Font { .system(size: size) }
+    private var small: Font { .system(size: size - 3) }
+    private var heading: Font { .system(size: size, weight: .semibold) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            statusRow
+            if !model.missing.isEmpty { permissions }
+            if model.expanded {
+                settings
+                history
+            } else if !model.reply.isEmpty {
+                CappedScroll(maxHeight: model.historyHeight) { wrapped(model.reply) }
+            }
+            if model.resumed && !model.running { resumedBanner }
+            if let reason = model.approval { approvalCard(reason) }
+            composer
+        }
+        .font(body_)
+        .controlSize(.large)
+        .padding(16)
+        .frame(width: Self.width)
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(
+            model.listening ? Theme.coral.opacity(0.7) : Theme.tide.opacity(0.5), lineWidth: 1.5))
+        // Take the height the content needs, and tell the window to match.
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { model.resized($0) }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .onChange(of: model.model) { model.settingsChanged() }
+        .onChange(of: model.effort) { model.settingsChanged() }
+        .onChange(of: model.textSize) { model.settingsChanged() }
+    }
+
+    /// Text that always wraps to its full height.
+    private func wrapped(_ text: String) -> some View {
+        Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var statusRow: some View {
+        HStack(spacing: 10) {
+            Circle().fill(model.running || model.listening ? Theme.coral : Theme.tide).frame(width: 11, height: 11)
+            Text(model.status).font(heading).lineLimit(3).truncationMode(.head)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if !model.lines.isEmpty && !model.running && !model.resumed {
+                pill("Start fresh", filled: false) { model.startFresh() }
+            }
+            if model.hasMarks { pill("Clear marks", filled: false) { model.clearMarks() } }
+            if model.running { pill("Stop", filled: true) { model.stop() } }
+            icon(model.expanded ? "chevron.up" : "chevron.down", "Show or hide the conversation") {
+                model.expanded.toggle()
+            }
+            icon("xmark", "Hide") { model.close() }
+        }
+    }
+
+    private func icon(_ name: String, _ help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: name).padding(4).contentShape(Rectangle()) }
+            .buttonStyle(.plain).help(help)
+    }
+
+    /// A button that grows with the text size, which system buttons don't.
+    private func pill(_ title: String, filled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(heading)
+                .foregroundStyle(filled ? Color.white : Color.primary)
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(filled ? Theme.coral : Color.primary.opacity(0.1),
+                            in: RoundedRectangle(cornerRadius: 9))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var composer: some View {
+        HStack(spacing: 10) {
+            Button { model.toggleMic() } label: {
+                Image(systemName: model.listening ? "mic.fill" : "mic")
+                    .foregroundStyle(model.listening ? Theme.coral : .primary)
+                    .padding(4).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Voice on or off (⌃⌥Space)")
+            TextField(model.running ? "Add a correction…" : "What should I do?", text: $model.draft,
+                      axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(1...5)
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+                .onSubmit { model.submit() }
+        }
+    }
+
+    private var settings: some View {
+        HStack(spacing: 14) {
+            Picker("Model", selection: $model.model) {
+                Text("Opus 5.6").tag("claude-opus-5-6")
+                Text("Sonnet 5.6").tag("claude-sonnet-5-6")
+                Text("Haiku 5.5").tag("claude-haiku-5-5")
+            }
+            .disabled(model.running)
+            Picker("Effort", selection: $model.effort) {
+                Text("Quick").tag("low")
+                Text("Balanced").tag("medium")
+                Text("Careful").tag("high")
+            }
+            .disabled(model.running)
+            Picker("Text size", selection: $model.textSize) {
+                ForEach(Self.textSizes, id: \.1) { Text($0.0).tag($0.1) }
+            }
+        }
+    }
+
+    private var resumedBanner: some View {
+        HStack(spacing: 10) {
+            Text("Picked up your last conversation.").fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            pill("Start fresh", filled: false) { model.startFresh() }
+        }
+        .padding(10)
+        .background(Theme.tide.opacity(0.15), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var permissions: some View {
+        HStack {
+            Text("Needs \(model.missing.joined(separator: " and ")). Relaunch after granting.")
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            pill("Grant…", filled: false) { model.grant() }
+        }
+        .padding(10)
+        .background(Theme.coral.opacity(0.15), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var history: some View {
+        Conversation(lines: model.lines, height: model.historyHeight) { row($0) }
+    }
+
+    @ViewBuilder private func row(_ line: Line) -> some View {
+        switch line.kind {
+        case .user:
+            Text(line.text).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Theme.tide.opacity(0.18), in: RoundedRectangle(cornerRadius: 12))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.leading, 80)
+        case .claude:
+            wrapped(line.text)
+        case .action:
+            wrapped(line.text).font(small).foregroundStyle(.secondary)
+        case .problem:
+            wrapped(line.text).foregroundStyle(Theme.coral)
+        }
+    }
+
+    private func approvalCard(_ reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Allow this?").font(.system(size: size + 3, weight: .bold))
+            CappedScroll(maxHeight: 220) { wrapped(reason) }
+            HStack(spacing: 10) {
+                Spacer()
+                pill("Don't Allow", filled: false) { model.answer(false) }
+                pill("Allow", filled: true) { model.answer(true) }
+            }
+        }
+        .padding(12)
+        .background(Theme.coral.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+/// As tall as its content, up to a limit, then it scrolls.
+private struct CappedScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder let content: Content
+    @State private var height: CGFloat = 20
+
+    var body: some View {
+        ScrollView {
+            content.onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height = $0 }
+        }
+        .frame(height: min(height, maxHeight))
+    }
+}
+
+/// The conversation. It follows new messages unless you have scrolled up to read earlier ones.
+private struct Conversation<Row: View>: View {
+    let lines: [Line]
+    let height: CGFloat
+    @ViewBuilder let row: (Line) -> Row
+    @State private var atEnd = true
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if lines.isEmpty {
+                        Text("Nothing yet. ⌃⌥Space turns voice on or off. Esc twice stops a task.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(lines) { line in row(line).id(line.id) }
+                    Color.clear.frame(height: 1).id("end")
+                        .onAppear { atEnd = true }
+                        .onDisappear { atEnd = false }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: height)
+            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: lines.last?.id) {
+                // Your own message always brings you back down.
+                if atEnd || lines.last?.kind == .user { proxy.scrollTo("end", anchor: .bottom) }
+            }
+        }
+    }
+}

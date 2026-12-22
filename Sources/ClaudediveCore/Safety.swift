@@ -1,0 +1,182 @@
+import Foundation
+
+/// What the Mac looks like at the moment an action is about to run.
+public struct ActionContext: Equatable {
+    public var appID = ""
+    public var appName = ""
+    public var windowTitle = ""
+    /// Accessibility label of the element under the pointer target.
+    public var targetLabel = ""
+    /// Accessibility label of the keyboard-focused element.
+    public var focusedLabel = ""
+    public var focusedIsSecure = false
+    public var focusedRole = ""
+    /// Role of the control under the pointer target, e.g. AXCheckBox.
+    public var targetRole = ""
+    /// Host of the web page holding the element the action goes to.
+    public var webHost = ""
+    /// Claude is showing Allow/Deny buttons, so a keystroke could answer them.
+    public var permissionPrompt = false
+    public var hitsOwnUI = false
+    public init() {}
+}
+
+public enum Verdict: Equatable {
+    case allow
+    case ask(String)
+    case block(String)
+}
+
+/// Rules enforced by the app, whatever the model decides. They depend on accessibility labels,
+/// so an unlabelled control passes; the system prompt covers that case with request_approval.
+public enum Safety {
+    private static let riskyWords = try! NSRegularExpression(
+        pattern: #"\b(send|comment|allow|approve|grant|authorize|authorise|trust|bypass|accept edits|delete|erase|remove|empty (the )?(trash|bin)|trash|buy|purchase|pay|place order|order now|submit|publish|post|tweet|transfer|unsubscribe|sign out|log out|format|discard|install|share|merge|deploy)\b"#,
+        options: .caseInsensitive)
+
+    private static let terminals: Set<String> = [
+        "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable",
+        "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "org.alacritty",
+    ]
+    private static let chatApps: Set<String> = [
+        "com.apple.MobileSMS", "com.tinyspeck.slackmacgap", "com.hnc.Discord",
+        "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "com.microsoft.teams2",
+    ]
+    private static let chatTitles = ["slack", "google chat", "whatsapp", "messenger", "discord", "teams"]
+    private static let deleteApps: Set<String> = [
+        "com.apple.finder", "com.apple.mail", "com.apple.MobileSMS", "com.apple.Photos",
+        "com.apple.Notes",
+    ]
+
+    /// Wording of a permission choice, wherever it sits in a label.
+    private static let permissionWords = #"\b(allow|approve|grant|don['’]t ask again)\b|^yes,"#
+    public static let claudeApp = "com.anthropic.claudefordesktop"
+    private static let chatHosts: Set<String> = [
+        "chat.google.com", "app.slack.com", "web.whatsapp.com", "discord.com", "teams.microsoft.com",
+        "www.messenger.com",
+    ]
+    private static let claudeSendLabels: Set<String> = ["send", "send message", "queue", "queue message"]
+    private static let harmlessPanes: Set<String> = [
+        "Appearance", "Displays", "Sound", "Wallpaper", "Screen Saver", "Trackpad", "Mouse",
+        "Keyboard", "Notifications", "Focus", "Desktop & Dock", "Control Center", "Battery",
+    ]
+    private static let settingControls: Set<String> = [
+        "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuItem",
+    ]
+    private static let changeWords = ["add", "remove", "+", "-", "−", "enable", "disable", "turn on",
+                                      "turn off", "change", "set up", "unlock", "reset", "erase"]
+
+    static func isRisky(_ label: String) -> Bool {
+        riskyWords.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil
+    }
+
+    /// Claude's own message box, as opposed to a terminal or other field on the same page.
+    static func isClaudeComposer(_ context: ActionContext) -> Bool {
+        context.webHost == "claude.ai" && context.focusedRole == "AXTextArea"
+            && context.focusedLabel.range(of: #"^(prompt|reply|write .* claude|reply to claude)"#,
+                                          options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Long labels that don't open with an action are titles, such as a session in Claude's sidebar.
+    private static func isTitle(_ label: String) -> Bool {
+        let words = label.split(separator: " ")
+        return words.count >= 5 && !isRisky(String(words[0]))
+            && label.range(of: permissionWords, options: [.regularExpression, .caseInsensitive]) == nil
+    }
+
+    public static func evaluate(_ action: Action, _ context: ActionContext) -> Verdict {
+        if context.hitsOwnUI { return .block("That is Claudedive's own control. You may not operate it.") }
+
+        let claude = context.webHost == "claude.ai"
+        let composer = isClaudeComposer(context)
+        let isTerminal = terminals.contains(context.appID)
+            || (claude && context.focusedLabel.lowercased().contains("terminal"))
+        let title = context.windowTitle.lowercased()
+        // Messages to Claude go without asking. Anywhere else that Return reaches a person or a shell,
+        // including a Claude app page we can't identify, it asks.
+        let returnSends = claude
+            ? context.focusedRole == "AXTextArea" && !composer
+            : isTerminal || context.appID == claudeApp || chatApps.contains(context.appID)
+                || chatHosts.contains(context.webHost) || chatTitles.contains { title.contains($0) }
+        let app = context.appName.isEmpty ? "the front app" : context.appName
+
+        if claude && context.permissionPrompt {
+            switch action {
+            case .type:
+                return .ask("Type while Claude is asking for permission")
+            case .key(let combo, _), .holdKey(let combo, _):
+                if !["tab", "escape", "esc"].contains(combo.name) {
+                    return .ask("Press \(combo.name) while Claude is asking for permission")
+                }
+            default: break
+            }
+        }
+
+        if context.appID == "com.apple.systempreferences" && !harmlessPanes.contains(context.windowTitle) {
+            let change = "Change a setting under \(context.windowTitle) in System Settings"
+            switch action {
+            case .click(.left, _, _, _), .mouseUp:
+                let label = context.targetLabel.lowercased()
+                if settingControls.contains(context.targetRole)
+                    || (context.targetRole == "AXButton" && changeWords.contains { label.hasPrefix($0) }) {
+                    return .ask(change)
+                }
+            case .key(let combo, _) where ["space", "return"].contains(combo.name):
+                return .ask(change)
+            default: break
+            }
+        }
+
+        func clickVerdict(_ label: String) -> Verdict {
+            if claude && (claudeSendLabels.contains(label.lowercased()) || isTitle(label)) { return .allow }
+            let choice = claude && label.range(of: permissionWords,
+                                               options: [.regularExpression, .caseInsensitive]) != nil
+            return choice || isRisky(label) ? .ask("Click “\(label)” in \(app)") : .allow
+        }
+
+        switch action {
+        case .click(.left, _, _, _), .mouseUp:
+            return clickVerdict(context.targetLabel)
+        case .drag:
+            return clickVerdict(context.targetLabel)
+        case .type(let text):
+            if context.focusedIsSecure {
+                return .block("A password field is focused. Ask the user to type it themselves.")
+            }
+            if returnSends && text.contains(where: \.isNewline) {
+                return .ask("Type text containing Return in \(app), which may \(isTerminal ? "run a command" : "send a message")")
+            }
+        case .key(let combo, _), .holdKey(let combo, _):
+            if context.focusedIsSecure && !["tab", "escape", "esc"].contains(combo.name) {
+                return .block("A password field is focused. Ask the user to type it themselves.")
+            }
+            let mods = combo.modifiers
+            let submits = ["return", "kp_enter"].contains(combo.name)
+            if submits && !composer && !mods.intersection([.command, .control]).isEmpty {
+                return .ask("Press the send/submit shortcut in \(app)")
+            }
+            if submits && returnSends && !mods.contains(.shift) {
+                return .ask("Press Return in \(app), which may \(isTerminal ? "run a command" : "send a message")")
+            }
+            if isTerminal && mods.contains(.control) && ["m", "j", "o"].contains(combo.name) {
+                return .ask("Run a command in \(app)")
+            }
+            if context.appID == "com.apple.mail" && mods.contains([.command, .shift]) && combo.name == "d" {
+                return .ask("Send the email in \(app)")
+            }
+            if isTerminal && mods.contains(.command) && combo.name == "v" {
+                return .ask("Paste into \(app), which may run a command")
+            }
+            if (submits || combo.name == "space") && isRisky(context.focusedLabel) {
+                return .ask("Activate “\(context.focusedLabel)” in \(app)")
+            }
+            if mods.contains(.command) && ["backspace", "delete"].contains(combo.name)
+                && (mods.contains(.shift) || deleteApps.contains(context.appID)) {
+                return .ask("Delete items in \(app)")
+            }
+        default:
+            break
+        }
+        return .allow
+    }
+}

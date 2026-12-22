@@ -1,0 +1,128 @@
+# Claudedive
+
+A Mac menu bar app for using your computer by asking. Say or type a task and Claude does it with the
+mouse and keyboard, while a bar at the top of the screen shows what it is doing and a coral ring shows
+where.
+
+Not affiliated with or endorsed by Anthropic or OpenAI.
+
+**Status: early.** It drives your real Mac, has been built and used on one machine (macOS 26), and
+several parts (multi-display capture, voice, taking over mid-task) have had little or no real use.
+
+## What it does
+
+- Voice or typed tasks, with corrections while it works
+- "Show me how…" draws circles, boxes, arrows and labels instead of clicking
+- Sees and controls every attached display
+- Pauses when you touch the mouse or keyboard, then carries on
+- Asks before consequential actions
+- Keeps the conversation across restarts
+
+## Requirements
+
+- macOS 14 or later
+- Swift 5.9 or later (the Command Line Tools are enough, no Xcode needed)
+- An Anthropic API key (see [Credentials](#credentials))
+
+## Build and run
+
+```bash
+swift run claudedive-check
+```
+
+```bash
+scripts/build-app.sh && open build/Claudedive.app
+```
+
+First launch:
+
+1. Grant **Screen Recording** and **Accessibility** (the bar has a button), then relaunch.
+2. For voice, turn on **Dictation** (System Settings, Keyboard). Apple's speech recognition needs it.
+3. Add your API key with **Set API Key…** in the menu bar.
+
+macOS ties the grants to the app's signature. Without a certificate the build is ad-hoc signed, so
+every rebuild looks like a new app, even though System Settings still shows the old one as allowed.
+Clear the stale entries with `tccutil reset All dev.claudedive.app`. To stop it happening, create a
+code signing certificate named `Claudedive Local` (Keychain Access, Certificate Assistant) and
+rebuild; the build script picks it up.
+
+## Credentials
+
+**API key (recommended).** Saved in your login Keychain with **Set API Key…**. An `ant auth login`
+sign-in also works.
+
+**Claude Code CLI.** If no key is saved and the `claude` command line tool is installed, the app runs
+it under your own login (menu item **Use My Claude Login (CLI)**). Anthropic's
+[documentation](https://code.claude.com/docs/en/legal-and-compliance) says third-party products may
+not offer claude.ai login or route requests through subscription plans without approval. Treat this
+mode as something for your own local experiments, check the current terms before relying on it, and
+do not ship it to others.
+
+In this mode the CLI gets no built-in tools and none of your settings, hooks or memory files. It
+reaches the Mac only through a private socket that accepts Claudedive's own child processes, and
+every action passes the same checks as below.
+
+## Use
+
+| | |
+|---|---|
+| Voice on / off | ⌃⌥Space, or the mic button |
+| Stop | Esc twice, ⌃⌥., the Stop button, or say "stop" |
+| Take over | move the mouse and it pauses, then carries on; click or type and it looks again first |
+| Correct it mid-task | type or talk while it runs |
+| "Show me how…" | it circles, boxes, points or labels instead of clicking |
+| Text size, model, effort | the row under the status line |
+| Conversation | scroll in the bar; the arrow hides it |
+| New conversation | **Start fresh** in the bar or the menu |
+| Action speed, instructions, spoken replies | menu bar icon |
+
+While voice is on it listens until you turn it off: 2.5 seconds of quiet sends what you said.
+Anything it hears counts, including other people, calls and videos, so turn it off around them, and
+use headphones if the Mac is playing sound. The menu bar icon is a microphone while it is on. It
+starts off after a relaunch. Saying "no" turns down an approval; allowing one takes a click.
+
+It starts on the display under your pointer and can switch to any other. It sees one display at a
+time, or small pictures of all of them, and cannot drag from one display to another.
+
+## What it asks before doing
+
+Messages typed into Claude's own message box (the desktop app or claude.ai) go without asking.
+The app asks before:
+
+- anything that reaches a person: Send, Comment or Post buttons, send shortcuts, Return in chat apps
+- Submit, Publish, Merge, Deploy, Unsubscribe, Buy, Pay, Delete, Trash, Remove, Discard, Share,
+  Install and sign out
+- Allow or Approve buttons, and any keystroke while Claude shows a permission prompt
+- changes in System Settings outside harmless panes such as Appearance or Sound
+- Return or paste in a terminal
+
+It refuses to type into password fields. The model is also told to ask before other consequential
+actions.
+
+**These checks can miss things.** They rely on accessibility labels, English wording and known app
+IDs. A message to a Claude session can make it run whatever that session's permissions allow. Watch
+it while it works, and close anything you would not want it to see.
+
+## Your data
+
+- Screenshots are sent to Anthropic.
+- Speech is recognised on the Mac when macOS supports it for your language.
+- The bar's history is kept in `~/Library/Application Support/Claudedive/history.json`.
+- In CLI mode the CLI saves conversations, screenshots included, under `~/.claude/projects` so they
+  can be resumed. It removes old ones after about 30 days.
+- A restart brings the conversation back but does not continue a half-done task; say "continue".
+
+## Limits
+
+- Shortcuts assume a US keyboard layout.
+- ⌃⌥Space is also macOS's "next input source" shortcut. If you use several input sources, turn that
+  one off.
+- Over the API, screenshots can't be trimmed from a conversation, so a very long task restarts with a
+  recap.
+
+## Layout
+
+- `Sources/ClaudediveCore`: actions, safety rules, API streaming, CLI bridge, agent loop (no UI)
+- `Sources/Claudedive`: capture, input, voice, hotkeys, bar and overlay
+- `Sources/claudedive-check`: checks for the core. `--live` also tests the real CLI against pretend
+  screens, which spends your plan or API usage
