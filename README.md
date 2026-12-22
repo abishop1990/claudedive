@@ -51,8 +51,8 @@ rebuild; the build script picks it up.
 **API key (recommended).** Saved in your login Keychain with **Set API Key…**. An `ant auth login`
 sign-in also works.
 
-**Claude Code CLI.** If no key is saved and the `claude` command line tool is installed, the app runs
-it under your own login (menu item **Use My Claude Login (CLI)**). Anthropic's
+**Claude Code CLI (off by default).** If the `claude` command line tool is installed, you can turn on
+**Use My Claude Login (CLI)** in the menu to have the app run it under your own login. Anthropic's
 [documentation](https://code.claude.com/docs/en/legal-and-compliance) says third-party products may
 not offer claude.ai login or route requests through subscription plans without approval. Treat this
 mode as something for your own local experiments, check the current terms before relying on it, and

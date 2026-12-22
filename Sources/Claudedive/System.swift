@@ -297,7 +297,6 @@ enum Credentials {
         return String(data: data, encoding: .utf8)
     }
 
-    static var hasKey: Bool { saved != nil }
 
     /// Keychain key, then ANTHROPIC_API_KEY, then an `ant auth login` profile.
     static func current() throws -> Credential {
@@ -321,6 +320,6 @@ enum Credentials {
             let token = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if process.terminationStatus == 0 && !token.isEmpty { return .bearer(token) }
         }
-        throw APIError(status: 0, message: "No Claude credentials. In the menu bar, turn on “Use My Claude Login” or use “Set API Key…”.")
+        throw APIError(status: 0, message: "No Claude credentials. Use “Set API Key…” in the menu bar.")
     }
 }

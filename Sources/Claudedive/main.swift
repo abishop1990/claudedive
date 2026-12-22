@@ -114,10 +114,10 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         }
     }
 
-    /// Your Claude login unless you chose otherwise, or saved an API key.
+    /// Off until you turn it on: an API key is the supported way to sign in.
     private var usesClaudeCode: Bool {
         guard agent.claudeCode != nil else { return false }
-        return UserDefaults.standard.object(forKey: "claudeCode") as? Bool ?? !Credentials.hasKey
+        return UserDefaults.standard.bool(forKey: "claudeCode")
     }
 
     @objc private func toggleClaudeCode(_ item: NSMenuItem) {
