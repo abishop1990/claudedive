@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Carbon.HIToolbox
+import CoreAudio
 import ClaudediveCore
 import Security
 import Speech
@@ -30,6 +31,35 @@ final class Hotkeys {
         RegisterEventHotKey(UInt32(keyCode), UInt32(controlKey | optionKey),
                             EventHotKeyID(signature: OSType(0x43444956), id: id),
                             GetApplicationEventTarget(), 0, &ref)
+    }
+}
+
+// MARK: Sound
+
+enum MacAudio {
+    /// Whether another process is sending sound out: a video, a call, a notification. Our own speech
+    /// is left out, as we stop listening while we talk. Anything we can't find out counts as sound.
+    static var othersArePlaying: Bool {
+        guard #available(macOS 14.2, *) else { return true }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return true }
+        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return true }
+        return processes.contains { process in
+            var address = address
+            var value: UInt32 = 0
+            var length = UInt32(MemoryLayout<UInt32>.size)
+            address.mSelector = kAudioProcessPropertyIsRunningOutput
+            guard AudioObjectGetPropertyData(process, &address, 0, nil, &length, &value) == noErr, value != 0
+            else { return false }
+            address.mSelector = kAudioProcessPropertyPID
+            guard AudioObjectGetPropertyData(process, &address, 0, nil, &length, &value) == noErr else { return true }
+            return pid_t(bitPattern: value) != getpid()
+        }
     }
 }
 
@@ -114,7 +144,11 @@ private final class Microphone: @unchecked Sendable {
 @MainActor
 final class Voice {
     var onPartial: (String) -> Void = { _ in }
-    var onUtterance: (String) -> Void = { _ in }
+    /// The request, and when its first words were heard.
+    var onUtterance: (String, TimeInterval) -> Void = { _, _ in }
+    /// Set while a prompt is showing, to note any sound a spoken answer could have come from.
+    var watchSound = false { didSet { if watchSound != oldValue { lastSound = nil } } }
+    private(set) var lastSound: TimeInterval?
     var onFailure: (String) -> Void = { _ in }
     private(set) var listening = false
 
@@ -128,6 +162,7 @@ final class Voice {
     private var session = 0
     private var sessionStarted: TimeInterval = 0
     private var quietUntil: TimeInterval = 0
+    private var said = ""
     private var retryAt: TimeInterval = 0
     private var quickFailures = 0
 
@@ -163,7 +198,8 @@ final class Voice {
         // Don't transcribe our own voice.
         endSession()
         onPartial(utterance.text)
-        quietUntil = now + 0.8
+        said = text
+        quietUntil = now + 2  // the synthesiser can be slow to start
         speaker.speak(AVSpeechUtterance(string: text))
     }
 
@@ -188,9 +224,14 @@ final class Voice {
         }
     }
 
+    private func noteSound() {
+        if watchSound && (speaker.isSpeaking || MacAudio.othersArePlaying) { lastSound = now }
+    }
+
     private func tick() {
         guard listening else { return }
-        if speaker.isSpeaking { quietUntil = now + 0.8 }
+        noteSound()
+        if speaker.isSpeaking { quietUntil = max(quietUntil, now + 0.8) }
         if now < quietUntil {
             endSession()
         } else if let text = utterance.take(at: now) {
@@ -204,9 +245,13 @@ final class Voice {
     }
 
     private func deliver(_ text: String) {
+        noteSound()
+        let began = utterance.began
         discard()
         beginSession()
-        onUtterance(text)
+        // The end of our own reply, caught by the microphone. A "no" or "stop" is never thrown away.
+        if began < quietUntil + 3, Utterance.isEcho(text, of: said), !Utterance.isNo(text) { return }
+        onUtterance(text, began)
     }
 
     private func beginSession() {
@@ -219,6 +264,7 @@ final class Voice {
         sessionStarted = now
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
+        request.contextualStrings = ["Allow", "Don't allow"]  // short answers are easy to mishear
         request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
         sink.set(request)
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
@@ -233,6 +279,7 @@ final class Voice {
         guard listening, from == session, task != nil else { return }
         if let text, !text.isEmpty {
             quickFailures = 0
+            noteSound()
             utterance.hear(text, at: now)
             onPartial(utterance.text)
         }

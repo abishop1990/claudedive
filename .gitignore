@@ -6,3 +6,32 @@ build/
 *.pem
 *.key
 .env*
+
+# Screenshots and screen recordings can show anything on the owner's screen. The app keeps none
+# in this folder; these stop one that gets saved here from being committed. To add a real image
+# asset, use `git add -f` after looking at it.
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.heic
+*.tif
+*.tiff
+*.bmp
+*.webp
+*.pdf
+*.mov
+*.mp4
+*.m4v
+*.[Pp][Nn][Gg]
+*.[Jj][Pp][Gg]
+*.[Jj][Pp][Ee][Gg]
+*.[Mm][Oo][Vv]
+Screenshot*
+Screen Shot*
+Screen Recording*
+# Conversation logs and app data, which hold screenshots as text.
+*.jsonl
+history.json
+handoff*.md
+tool-results/

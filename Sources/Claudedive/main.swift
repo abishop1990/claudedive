@@ -26,7 +26,29 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
     private var lastNote = ""
     private var monitors: [Any] = []
     private var lastEscape: TimeInterval = 0
+    private var barTouched: TimeInterval = 0
     private let paces: [(String, Double)] = [("Deliberate", 2.0), ("Balanced", 1.0), ("Fast", 0.35)]
+
+    /// Off until you turn it on: anyone the microphone hears could be the one saying "allow".
+    private var voiceAllows: Bool {
+        get { UserDefaults.standard.bool(forKey: "voiceAllow") }
+        set { UserDefaults.standard.set(newValue, forKey: "voiceAllow") }
+    }
+    private var promptShown: TimeInterval = 0
+
+    /// Talk to a pet or a person is left out. On unless you turn it off.
+    private var ignoresSideTalk: Bool {
+        get { UserDefaults.standard.object(forKey: "ignoreSideTalk") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "ignoreSideTalk") }
+    }
+    private lazy var sideTalk = SideTalk(
+        transport: HTTPTransport(credential: Credentials.current), executable: ClaudeCode.installed,
+        directory: folder.appendingPathComponent("sidetalk"),
+        usageFile: folder.appendingPathComponent("usage.jsonl"))
+    /// Spoken words whose audience is still being judged.
+    private var judging = 0
+    /// Moves when Stop or Start Fresh means whatever was said before no longer counts.
+    private var hearingEra = 0
 
     private var speaks: Bool {
         get { UserDefaults.standard.bool(forKey: "speak") }
@@ -43,7 +65,20 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         model.model = defaults.string(forKey: "model") ?? model.model
         model.effort = defaults.string(forKey: "effort") ?? model.effort
         model.textSize = defaults.object(forKey: "textSize") as? Double ?? model.textSize
-        if let visible = NSScreen.main?.visibleFrame { model.historyHeight = min(520, visible.height * 0.45) }
+        if let visible = NSScreen.main?.visibleFrame {
+            model.maxWidth = visible.width - 16
+            model.maxHistory = visible.height - 320
+            model.defaultHistory = min(520, visible.height * 0.45)
+        }
+        model.setSize(width: defaults.object(forKey: "barWidth") as? Double ?? PanelModel.defaultWidth,
+                      history: defaults.object(forKey: "barHistory") as? Double ?? model.defaultHistory)
+        model.expanded = !defaults.bool(forKey: "compact")
+        model.sizeChanged = { [weak self] in
+            guard let self else { return }
+            UserDefaults.standard.set(Double(self.model.width), forKey: "barWidth")
+            UserDefaults.standard.set(Double(self.model.historyHeight), forKey: "barHistory")
+            UserDefaults.standard.set(!self.model.expanded, forKey: "compact")
+        }
         applySettings()
         desktop.pace = defaults.object(forKey: "pace") as? Double ?? 1.0
         model.clearMarks = { [weak self] in self?.desktop.clearAnnotations() }
@@ -52,7 +87,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         model.stop = { [weak self] in self?.stop() }
         model.toggleMic = { [weak self] in self?.toggleVoice() }
         voice.onPartial = { [weak self] in self?.model.hearing = $0 }
-        voice.onUtterance = { [weak self] in self?.heard($0) }
+        voice.onUtterance = { [weak self] in self?.heard($0, began: $1) }
         voice.onFailure = { [weak self] message in
             self?.showListening(false)
             self?.model.reply = message
@@ -91,7 +126,10 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         }
         agent.claudeCode = ClaudeCode(executable: executable, socket: toolSocket.path,
                                       directory: folder.appendingPathComponent("session"),
-                                      sessionID: UserDefaults.standard.string(forKey: "cliSession"))
+                                      sessionID: UserDefaults.standard.string(forKey: "cliSession"),
+                                      contextTokens: UserDefaults.standard.integer(forKey: "cliContext"),
+                                      usageFile: folder.appendingPathComponent("usage.jsonl"))
+        agent.claudeCode?.onContext = { UserDefaults.standard.set($0, forKey: "cliContext") }
         agent.claudeCode?.onSession = { UserDefaults.standard.set($0, forKey: "cliSession") }
     }
 
@@ -104,7 +142,10 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         let remembers = usesClaudeCode && agent.claudeCode?.sessionID != nil
         agent.carryOver = History.carryOver(handoff: note, lines: remembers ? [] : model.lines)
         agent.recap = { [weak self] in
-            self.flatMap { History.carryOver(handoff: nil, lines: $0.model.lines) }
+            guard var lines = self?.model.lines else { return nil }
+            // The request being made now follows the recap, so it isn't part of it.
+            if lines.last?.kind == .user { lines.removeLast() }
+            return History.carryOver(handoff: nil, lines: lines)
         }
         agent.onCarriedOver = { [weak self] in self?.history.retireHandoff() }
         if let note {
@@ -128,7 +169,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
     }
 
     private func buildPanel() {
-        panel = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: PanelView.width, height: 90),
+        panel = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: model.shownWidth, height: 90),
                               styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .floating
         panel.isOpaque = false
@@ -138,25 +179,24 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        model.resized = { [weak self] height in
-            DispatchQueue.main.async { self?.resizePanel(to: height) }
+        model.resized = { [weak self] size in
+            DispatchQueue.main.async { self?.resizePanel(to: size) }
         }
         let host = NSHostingView(rootView: PanelView(model: model))
         host.sizingOptions = []
         panel.contentView = host
         if let visible = NSScreen.main?.visibleFrame {
-            panel.setFrameTopLeftPoint(NSPoint(x: visible.midX - PanelView.width / 2, y: visible.maxY - 8))
+            panel.setFrameTopLeftPoint(NSPoint(x: visible.midX - model.shownWidth / 2, y: visible.maxY - 8))
         }
     }
 
     /// The top edge stays put as the bar grows, unless that would push the buttons off the screen.
-    private func resizePanel(to height: CGFloat) {
-        var frame = panel.frame
-        guard height > 0, abs(frame.height - height) > 0.5 else { return }
-        frame.origin.y = frame.maxY - height
-        frame.size.height = height
-        if let visible = panel.screen?.visibleFrame { frame.origin.y = max(frame.origin.y, visible.minY) }
-        panel.setFrame(frame, display: true)
+    private func resizePanel(to size: CGSize) {
+        guard size.width > 0, size.height > 0,
+              abs(panel.frame.height - size.height) > 0.5 || abs(panel.frame.width - size.width) > 0.5
+        else { return }
+        panel.setFrame(PanelModel.frame(panel.frame, fitting: size, on: panel.screen?.visibleFrame,
+                                        keepingLeft: model.resizing), display: true)
     }
 
     /// Escape twice stops a task. The user's mouse and keyboard take over from Claude.
@@ -176,6 +216,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
                 let shortcut = event.type == .keyDown && event.modifierFlags.contains([.control, .option])
                     && [kVK_Space, kVK_ANSI_Period].contains(Int(event.keyCode))
                 if elsewhere && !escape && !shortcut { self.desktop.userInput(event) }
+                if !elsewhere && event.type == .leftMouseDown { self.barTouched = event.timestamp }
             }
         }
         if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { handle($0, true) }) {
@@ -198,6 +239,10 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         _ = add("Show Bar", #selector(showPanel))
         _ = add("Start Fresh", #selector(newConversation))
         add("Speak Replies", #selector(toggleSpeech(_:))).state = speaks ? .on : .off
+        add("Allow by Voice", #selector(toggleVoiceAllow(_:))).state = voiceAllows ? .on : .off
+        add("Ignore Side Talk", #selector(toggleSideTalk(_:))).state = ignoresSideTalk ? .on : .off
+        add("Send Screen With Each Task", #selector(toggleFirstLook(_:))).state =
+            UserDefaults.standard.bool(forKey: "firstLook") ? .on : .off
         let speed = NSMenu()
         let saved = UserDefaults.standard.object(forKey: "pace") as? Double ?? 1.0
         for (title, value) in paces {
@@ -269,6 +314,23 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         applySettings()
     }
 
+    @objc private func toggleVoiceAllow(_ item: NSMenuItem) {
+        voiceAllows.toggle()
+        item.state = voiceAllows ? .on : .off
+    }
+
+    @objc private func toggleFirstLook(_ item: NSMenuItem) {
+        item.state = item.state == .on ? .off : .on
+        UserDefaults.standard.set(item.state == .on, forKey: "firstLook")
+        applySettings()
+    }
+
+    @objc private func toggleSideTalk(_ item: NSMenuItem) {
+        ignoresSideTalk.toggle()
+        item.state = ignoresSideTalk ? .on : .off
+        if !ignoresSideTalk { sideTalk.stop() }
+    }
+
     @objc private func toggleSpeech(_ item: NSMenuItem) {
         speaks.toggle()
         item.state = speaks ? .on : .off
@@ -301,6 +363,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         config.effort = model.effort
         config.instructions = UserDefaults.standard.string(forKey: "instructions") ?? ""
         config.useClaudeCode = usesClaudeCode
+        config.firstLook = UserDefaults.standard.bool(forKey: "firstLook")
         desktop.maxImage = config.useClaudeCode ? CGSize(width: 1366, height: 900) : CGSize(width: 1920, height: 1080)
         agent.config = config
     }
@@ -311,6 +374,13 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         let text = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         model.draft = ""
+        // While a prompt is up: "allow" approves, "no" turns it down, "stop" ends the task, and anything
+        // else is a new instruction that closes the prompt with nothing approved (see send).
+        if model.approval != nil && (Utterance.isYes(text) || Utterance.isNo(text)) {
+            add(.user, text)
+            if Utterance.isStop(text) { stop() } else { answer(Utterance.isYes(text)) }
+            return
+        }
         send(text)
     }
 
@@ -319,7 +389,8 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         voice.hush()
         dropKeyboard()
         if model.running {
-            agent.steer(text)
+            agent.steer(text)  // first, so the refusal below is read as "something else was said"
+            answer(false)
             return
         }
         applySettings()
@@ -332,13 +403,16 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         desktop.chooseDisplay()
         run = Task {
             await agent.run(text)
+            answer(false)  // a card still up belongs to a run that has ended
             desktop.finishTask()
             model.running = false
             run = nil
+            if !panel.isVisible { showPanel() }  // replies are never spoken, so show this one
         }
     }
 
     private func stop() {
+        hearingEra += 1
         run?.cancel()
         answer(false)
         voice.hush()
@@ -362,17 +436,50 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
                                            accessibilityDescription: "Claudedive")
     }
 
-    /// Speech can stop a task or turn down an approval. Allowing one takes a click.
-    private func heard(_ text: String) {
-        if Utterance.isFiller(text) { return }
-        if model.approval != nil && Utterance.isNo(text) {
+    /// Speech can stop a task or turn down an approval. It can allow one only if you turned that on.
+    private func heard(_ text: String, began: TimeInterval) {
+        // With a prompt up, even "ok" is an answer other than "allow". Only bare noises are ignored.
+        if Utterance.isNoise(text) || (model.approval == nil && Utterance.isFiller(text)) { return }
+        if Utterance.isMute(text) {
             add(.user, text)
-            answer(false)
-        } else if model.running && Utterance.isStop(text) {
+            answer(false)  // not "allow", so a waiting action is dropped
+            if voice.listening { toggleVoice() }
+        } else if (model.running || judging > 0) && Utterance.isStop(text) {
             add(.user, text)
             stop()
+        } else if model.approval != nil && Utterance.isNo(text) {
+            add(.user, text)
+            answer(false)
+        } else if model.approval != nil && Utterance.isYes(text) {
+            add(.user, text)
+            // Something said before this may yet turn out to be "not that one".
+            if let reason = judging > 0 ? "Still reading what you said just before. Say it again."
+                : VoiceApproval.refusal(enabled: voiceAllows, began: began, shown: promptShown,
+                                        lastSound: voice.lastSound) {
+                model.voiceHint = reason
+                add(.problem, reason)
+            } else {
+                add(.action, "Allowed by voice")
+                answer(true)
+            }
         } else {
-            send(text)
+            consider(text)
+        }
+    }
+
+    /// A new instruction, unless it was said to someone else. An ignored line approves nothing and
+    /// leaves any prompt up.
+    private func consider(_ text: String) {
+        guard ignoresSideTalk else { return send(text) }
+        let state = model.approval != nil ? "waiting for approval" : model.running ? "working on a task" : "idle"
+        let context = model.reply.isEmpty ? state : "\(state). The assistant last said: \(model.reply.suffix(400))"
+        let era = hearingEra
+        judging += 1
+        Task {
+            let mine = await sideTalk.isForClaudedive(text, context: context, useClaudeCode: usesClaudeCode)
+            judging -= 1
+            guard era == hearingEra else { return }
+            if mine { send(text) } else { add(.action, "Not for me: \(text)") }
         }
     }
 
@@ -405,8 +512,12 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         if Task.isCancelled { return false }
         showPanel()
         NSSound.beep()
-        if speaks { voice.say("I need your OK.") }
         model.approval = reason
+        promptShown = ProcessInfo.processInfo.systemUptime
+        voice.watchSound = true
+        model.voiceHint = !voice.listening ? nil
+            : voiceAllows ? "Say “allow”. Say anything else and it won’t be done."
+            : "Say anything else and it won’t be done."
         let approved = await withCheckedContinuation { pendingApproval = $0 }
         dropKeyboard()
         try? await Task.sleep(nanoseconds: 150_000_000)
@@ -415,7 +526,8 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
     }
 
     func hold() async {
-        while voice.listening && !model.hearing.isEmpty && !Task.isCancelled {
+        // Words still being judged may be a correction, so nothing acts until they are.
+        while (voice.listening && !model.hearing.isEmpty || judging > 0) && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 150_000_000)
         }
     }
@@ -424,6 +536,8 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         guard let continuation = pendingApproval else { return }
         pendingApproval = nil
         model.approval = nil
+        model.voiceHint = nil
+        voice.watchSound = false
         continuation.resume(returning: approved)
     }
 
@@ -450,11 +564,20 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         panel.orderFrontRegardless()
     }
 
+    var hasKeyboard: Bool { panel.isKeyWindow }
+
+    /// A message being written, or a click in the bar moments ago that may be the start of one.
+    var holdsDraft: Bool {
+        guard panel.isKeyWindow else { return false }
+        return !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || ProcessInfo.processInfo.systemUptime - barTouched < 5
+    }
+
+    func waitingForMessage(_ on: Bool) {
+        model.waitingForMessage = on
+    }
+
     func releaseKeyboard() async throws {
-        // Don't yank focus while the user is half-way through typing a correction.
-        while panel.isKeyWindow && !model.draft.isEmpty {
-            try await Task.sleep(nanoseconds: 200_000_000)
-        }
         guard panel.isKeyWindow else { return }
         dropKeyboard()
         try await Task.sleep(nanoseconds: 120_000_000)

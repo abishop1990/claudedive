@@ -11,13 +11,25 @@ final class PanelModel: ObservableObject {
     @Published var activity = ""
     @Published var reply = ""
     @Published var approval: String?
+    /// How the prompt can be answered by voice, or why a spoken answer didn't count.
+    @Published var voiceHint: String?
     @Published var missing: [String] = []
     @Published var expanded = true
     @Published var paused = false
+    @Published var waitingForMessage = false
     @Published var textSize: Double = 17
     /// Showing a conversation from before the last restart.
     @Published var resumed = false
     @Published var historyHeight: CGFloat = 460
+    /// Width at full size. Compact has its own.
+    @Published var width = PanelModel.defaultWidth
+    /// True while the corner is being dragged, so the window keeps its left edge.
+    private(set) var resizing = false
+    var maxWidth: CGFloat = 1400
+    var maxHistory: CGFloat = 900
+    var defaultHistory: CGFloat = 460
+    var sizeChanged: () -> Void = {}
+    private var dragStart: (point: CGPoint, width: CGFloat, history: CGFloat)?
     @Published var hasMarks = false
     @Published var model = "claude-opus-5-6"
     @Published var effort = "low"
@@ -31,11 +43,65 @@ final class PanelModel: ObservableObject {
     var clearMarks: () -> Void = {}
     var close: () -> Void = {}
     var startFresh: () -> Void = {}
-    var resized: (CGFloat) -> Void = { _ in }
+    var resized: (CGSize) -> Void = { _ in }
+
+    static let defaultWidth: CGFloat = 760
+    static let compactWidth: CGFloat = 440
+    static let minWidth: CGFloat = 640
+    static let minHistory: CGFloat = 120
+
+    var shownWidth: CGFloat { expanded ? width : Self.compactWidth }
+
+    /// Sets the full size, kept within what fits on the screen.
+    func setSize(width: CGFloat, history: CGFloat) {
+        self.width = min(max(width, Self.minWidth), max(maxWidth, Self.minWidth)).rounded()
+        historyHeight = min(max(history, Self.minHistory), max(maxHistory, Self.minHistory)).rounded()
+    }
+
+    /// Points are in screen coordinates, which grow upwards.
+    func beginResize(at point: CGPoint) {
+        dragStart = (point, width, historyHeight)
+        resizing = true
+    }
+
+    func resize(to point: CGPoint) {
+        guard let start = dragStart else { return }
+        setSize(width: start.width + point.x - start.point.x, history: start.history + start.point.y - point.y)
+    }
+
+    func endResize() {
+        guard dragStart != nil else { return }
+        dragStart = nil
+        resizing = false
+        sizeChanged()
+    }
+
+    func resetSize() {
+        setSize(width: Self.defaultWidth, history: defaultHistory)
+        sizeChanged()
+    }
+
+    func toggleCompact() {
+        expanded.toggle()
+        sizeChanged()
+    }
+
+    /// Where the window goes for a new content size: the top stays put, and so does the middle,
+    /// or the left edge while the corner is being dragged.
+    static func frame(_ old: CGRect, fitting size: CGSize, on visible: CGRect?, keepingLeft: Bool) -> CGRect {
+        var frame = CGRect(x: keepingLeft ? old.minX : (old.midX - size.width / 2).rounded(),
+                           y: old.maxY - size.height, width: size.width, height: size.height)
+        if let visible {
+            frame.origin.x = max(min(frame.origin.x, visible.maxX - size.width), visible.minX)
+            frame.origin.y = max(frame.origin.y, visible.minY)
+        }
+        return frame
+    }
 
     var status: String {
         if approval != nil { return "Needs your OK" }
         if paused { return "Paused while you use the Mac" }
+        if waitingForMessage { return "Waiting for your message" }
         if !hearing.isEmpty { return hearing }
         if running { return activity.isEmpty ? "Thinking…" : activity }
         return listening ? "Listening…" : "Ready"
@@ -50,7 +116,6 @@ enum Theme {
 
 /// The bar at the top of the screen: status, conversation, approvals and the message field.
 struct PanelView: View {
-    static let width: CGFloat = 760
     static let textSizes: [(String, Double)] = [("Small", 14), ("Medium", 17), ("Large", 20), ("Extra large", 24)]
     @ObservedObject var model: PanelModel
 
@@ -67,7 +132,7 @@ struct PanelView: View {
                 settings
                 history
             } else if !model.reply.isEmpty {
-                CappedScroll(maxHeight: model.historyHeight) { wrapped(model.reply) }
+                CappedScroll(maxHeight: min(model.historyHeight, 140)) { wrapped(model.reply) }
             }
             if model.resumed && !model.running { resumedBanner }
             if let reason = model.approval { approvalCard(reason) }
@@ -76,14 +141,17 @@ struct PanelView: View {
         .font(body_)
         .controlSize(.large)
         .padding(16)
-        .frame(width: Self.width)
+        .frame(width: model.shownWidth)
         .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(
             model.listening ? Theme.coral.opacity(0.7) : Theme.tide.opacity(0.5), lineWidth: 1.5))
+        .overlay(alignment: .bottomTrailing) {
+            if model.expanded { ResizeGrip(model: model).frame(width: 14, height: 14).padding(4) }
+        }
         // Take the height the content needs, and tell the window to match.
         .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { model.resized($0) }
-        .frame(maxHeight: .infinity, alignment: .top)
+        .onGeometryChange(for: CGSize.self, of: { $0.size }) { model.resized($0) }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: model.model) { model.settingsChanged() }
         .onChange(of: model.effort) { model.settingsChanged() }
         .onChange(of: model.textSize) { model.settingsChanged() }
@@ -98,17 +166,16 @@ struct PanelView: View {
     private var statusRow: some View {
         HStack(spacing: 10) {
             Circle().fill(model.running || model.listening ? Theme.coral : Theme.tide).frame(width: 11, height: 11)
-            Text(model.status).font(heading).lineLimit(3).truncationMode(.head)
+            Text(model.status).font(heading).lineLimit(model.expanded ? 3 : 2).truncationMode(.head)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            if !model.lines.isEmpty && !model.running && !model.resumed {
+            if model.expanded && !model.lines.isEmpty && !model.running && !model.resumed {
                 pill("Start fresh", filled: false) { model.startFresh() }
             }
             if model.hasMarks { pill("Clear marks", filled: false) { model.clearMarks() } }
             if model.running { pill("Stop", filled: true) { model.stop() } }
-            icon(model.expanded ? "chevron.up" : "chevron.down", "Show or hide the conversation") {
-                model.expanded.toggle()
-            }
+            icon(model.expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                 model.expanded ? "Compact" : "Full size") { model.toggleCompact() }
             icon("xmark", "Hide") { model.close() }
         }
     }
@@ -139,7 +206,8 @@ struct PanelView: View {
             }
             .buttonStyle(.plain)
             .help("Voice on or off (⌃⌥Space)")
-            TextField(model.running ? "Add a correction…" : "What should I do?", text: $model.draft,
+            TextField(model.approval != nil ? "Or tell me something else…"
+                          : model.running ? "Add a correction…" : "What should I do?", text: $model.draft,
                       axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...5)
@@ -166,6 +234,7 @@ struct PanelView: View {
             Picker("Text size", selection: $model.textSize) {
                 ForEach(Self.textSizes, id: \.1) { Text($0.0).tag($0.1) }
             }
+            .fixedSize()  // its own choices are the longest, so the other two give way
         }
     }
 
@@ -216,6 +285,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Allow this?").font(.system(size: size + 3, weight: .bold))
             CappedScroll(maxHeight: 220) { wrapped(reason) }
+            if let hint = model.voiceHint { wrapped(hint).font(small).foregroundStyle(.secondary) }
             HStack(spacing: 10) {
                 Spacer()
                 pill("Don't Allow", filled: false) { model.answer(false) }
@@ -224,6 +294,53 @@ struct PanelView: View {
         }
         .padding(12)
         .background(Theme.coral.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+/// The corner you drag to resize the bar; double-click for the usual size. An AppKit view, so the
+/// drag resizes instead of moving the window.
+private struct ResizeGrip: NSViewRepresentable {
+    let model: PanelModel
+
+    func makeNSView(context: Context) -> Handle { Handle(model: model) }
+    func updateNSView(_ view: Handle, context: Context) {}
+
+    final class Handle: NSView {
+        private let model: PanelModel
+
+        init(model: PanelModel) {
+            self.model = model
+            super.init(frame: .zero)
+            toolTip = "Drag to resize. Double-click for the usual size."
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+
+        private func point(_ event: NSEvent) -> CGPoint {
+            window?.convertPoint(toScreen: event.locationInWindow) ?? .zero
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 { model.resetSize() } else { model.beginResize(at: point(event)) }
+        }
+
+        override func mouseDragged(with event: NSEvent) { model.resize(to: point(event)) }
+        override func mouseUp(with event: NSEvent) { model.endResize() }
+
+        override func draw(_ dirtyRect: NSRect) {
+            NSColor.secondaryLabelColor.setStroke()
+            let lines = NSBezierPath()
+            for inset in [2.0, 6.0, 10.0] {
+                lines.move(to: NSPoint(x: inset, y: 1))
+                lines.line(to: NSPoint(x: bounds.maxX - 1, y: bounds.maxY - inset))
+            }
+            lines.lineWidth = 1
+            lines.stroke()
+        }
     }
 }
 

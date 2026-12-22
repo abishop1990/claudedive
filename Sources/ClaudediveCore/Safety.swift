@@ -11,6 +11,10 @@ public struct ActionContext: Equatable {
     public var focusedLabel = ""
     public var focusedIsSecure = false
     public var focusedRole = ""
+    /// What the focused field holds, to show in an approval.
+    public var focusedValue = ""
+    /// Label of the button Return presses in the focused window.
+    public var defaultButton = ""
     /// Role of the control under the pointer target, e.g. AXCheckBox.
     public var targetRole = ""
     /// Host of the web page holding the element the action goes to.
@@ -84,8 +88,26 @@ public enum Safety {
             && label.range(of: permissionWords, options: [.regularExpression, .caseInsensitive]) == nil
     }
 
+    private static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
+
+    /// The button a typed or pressed Return would set off, if it is one worth asking about.
+    public static func returnPresses(_ context: ActionContext) -> String? {
+        // A text area takes Return as a new line, and messages to Claude need no approval.
+        if context.focusedRole == "AXTextArea" || isClaudeComposer(context) { return nil }
+        if !textRoles.contains(context.focusedRole) && isRisky(context.focusedLabel) { return context.focusedLabel }
+        return isRisky(context.defaultButton) ? context.defaultButton : nil
+    }
+
     public static func evaluate(_ action: Action, _ context: ActionContext) -> Verdict {
         if context.hitsOwnUI { return .block("That is Claudedive's own control. You may not operate it.") }
+        switch action {
+        case .key(let combo, _), .holdKey(let combo, _):
+            // Turning the microphone on would let whatever the Mac is playing speak as the user.
+            if combo.modifiers.isSuperset(of: [.control, .option]) && ["space", "."].contains(combo.name) {
+                return .block("That is Claudedive's own shortcut.")
+            }
+        default: break
+        }
 
         let claude = context.webHost == "claude.ai"
         let composer = isClaudeComposer(context)
@@ -146,6 +168,9 @@ public enum Safety {
             if returnSends && text.contains(where: \.isNewline) {
                 return .ask("Type text containing Return in \(app), which may \(isTerminal ? "run a command" : "send a message")")
             }
+            if text.contains(where: \.isNewline), let button = returnPresses(context) {
+                return .ask("Type a Return that activates “\(button)” in \(app)")
+            }
         case .key(let combo, _), .holdKey(let combo, _):
             if context.focusedIsSecure && !["tab", "escape", "esc"].contains(combo.name) {
                 return .block("A password field is focused. Ask the user to type it themselves.")
@@ -166,6 +191,9 @@ public enum Safety {
             }
             if isTerminal && mods.contains(.command) && combo.name == "v" {
                 return .ask("Paste into \(app), which may run a command")
+            }
+            if submits, let button = returnPresses(context) {
+                return .ask("Press Return, which activates “\(button)” in \(app)")
             }
             if (submits || combo.name == "space") && isRisky(context.focusedLabel) {
                 return .ask("Activate “\(context.focusedLabel)” in \(app)")

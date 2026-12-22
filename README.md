@@ -72,14 +72,26 @@ every action passes the same checks as below.
 | Correct it mid-task | type or talk while it runs |
 | "Show me how…" | it circles, boxes, points or labels instead of clicking |
 | Text size, model, effort | the row under the status line |
-| Conversation | scroll in the bar; the arrow hides it |
+| Conversation | scroll in the bar |
+| Resize the bar | drag its bottom-right corner; double-click the corner for the usual size |
+| Compact | the arrows button in the bar; it shows the status, latest reply and message field |
+| Mic off by voice | say "stop listening" or "mute" |
+| Faster start | **Send Screen With Each Task** in the menu (off by default) sends a picture of the screen with each new request, so Claude can act without asking for one. It goes even with questions that need no screen, and on-screen text then reaches Claude inside your message, where a planted instruction is harder to tell from yours |\n| Side talk | talk to a pet or a person is ignored and shown as "Not for me"; **Ignore Side Talk** in the menu turns this off. A small model judges each spoken line, so it can be wrong; "stop", "no" and "allow" are never judged |
+| Reply with the bar closed | the bar comes back when a task ends |
 | New conversation | **Start fresh** in the bar or the menu |
 | Action speed, instructions, spoken replies | menu bar icon |
 
 While voice is on it listens until you turn it off: 2.5 seconds of quiet sends what you said.
 Anything it hears counts, including other people, calls and videos, so turn it off around them, and
 use headphones if the Mac is playing sound. The menu bar icon is a microphone while it is on. It
-starts off after a relaunch. Saying "no" turns down an approval; allowing one takes a click.
+starts off after a relaunch. Saying "no" turns down an approval. Saying "allow" approves one only after you turn on **Allow by
+Voice** in the menu (off by default), and then only while the prompt is showing, for that word on its
+own, and not while the Mac is playing sound. **It can't tell voices apart**, so anyone the microphone
+hears can approve a send or a delete.
+While a prompt is up you can still talk or type: anything other than "allow" leaves the action
+undone and goes straight to Claude. The prompt is never read aloud.
+Spoken replies are off unless you check **Speak Replies** in the menu; it stops listening while it
+talks.
 
 It starts on the display under your pointer and can switch to any other. It sees one display at a
 time, or small pictures of all of them, and cannot drag from one display to another.
@@ -96,8 +108,12 @@ The app asks before:
 - changes in System Settings outside harmless panes such as Appearance or Sound
 - Return or paste in a terminal
 
-It refuses to type into password fields. The model is also told to ask before other consequential
-actions.
+Return onto a risky button, including a dialog's default button, asks too. The approval card shows
+the window and the text about to go out. Turning something down also drops the actions sent with it.
+
+It refuses to type into password fields and stops if one takes the focus part-way through, and it
+may not press its own shortcuts. While you have a half-typed message in the bar it waits, so your
+correction is read first. The model is also told to ask before other consequential actions.
 
 **These checks can miss things.** They rely on accessibility labels, English wording and known app
 IDs. A message to a Claude session can make it run whatever that session's permissions allow. Watch
@@ -108,9 +124,14 @@ it while it works, and close anything you would not want it to see.
 - Screenshots are sent to Anthropic.
 - Speech is recognised on the Mac when macOS supports it for your language.
 - The bar's history is kept in `~/Library/Application Support/Claudedive/history.json`.
+- In CLI mode, token counts (no content) are kept for 8 days in `usage.jsonl` in the same folder.
 - In CLI mode the CLI saves conversations, screenshots included, under `~/.claude/projects` so they
-  can be resumed. It removes old ones after about 30 days.
+  can be resumed. Claude Code is meant to remove old ones (its
+  `cleanupPeriodDays` setting, 30 days by default), but don't count on that, and Claudedive itself
+  never deletes them.
 - A restart brings the conversation back but does not continue a half-done task; say "continue".
+- Old screenshots are re-read on every step. In CLI mode, once a conversation passes about 50,000
+  tokens the next task starts a new one with a short text recap.
 
 ## Limits
 

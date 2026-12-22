@@ -24,9 +24,16 @@ public final class ClaudeCode: @unchecked Sendable {
     /// The conversation to resume, kept by the CLI on disk.
     public private(set) var sessionID: String?
     public var onSession: (String?) -> Void = { _ in }
+    /// Size of the conversation as of the last request, so a heavy one can be replaced.
+    public private(set) var contextTokens: Int
+    public var onContext: (Int) -> Void = { _ in }
+    private let usage: UsageLog?
 
-    public init(executable: String, socket: String, directory: URL, sessionID: String? = nil) {
+    public init(executable: String, socket: String, directory: URL, sessionID: String? = nil,
+                contextTokens: Int = 0, usageFile: URL? = nil) {
+        usage = usageFile.map(UsageLog.init)
         self.sessionID = sessionID
+        self.contextTokens = contextTokens
         self.executable = executable
         self.socket = socket
         self.directory = directory
@@ -63,15 +70,20 @@ public final class ClaudeCode: @unchecked Sendable {
         process.arguments = try arguments(config)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         process.currentDirectoryURL = directory
+        usage?.prune()
         // A clean environment, so an API key or a parent Claude session can't change who pays.
         var environment = ProcessInfo.processInfo.environment.filter {
             ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "SHELL"].contains($0.key)
         }
         environment["MCP_TOOL_TIMEOUT"] = "3600000"  // an approval can sit for a while
+        // A long task compacts part-way. This is the smallest window the CLI documents.
+        environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "100000"
         process.environment = environment
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = stderr
+        // A message with a picture outgrows the pipe, so a CLI that has gone must not take us with it.
+        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
         errors = Data()
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -103,20 +115,25 @@ public final class ClaudeCode: @unchecked Sendable {
     }
 
     /// Sends one user message and returns when the CLI reports that turn finished.
-    public func turn(_ text: String, config: AgentConfig, onNote: @escaping (String) -> Void) async throws {
+    public func turn(_ text: String, with attachments: [JSON] = [], config: AgentConfig,
+                     onNote: @escaping (String) -> Void) async throws {
         if process?.isRunning != true || settings != config {
             end()
             try start(config)
         }
-        let message: JSON = ["type": "user", "message": ["role": "user", "content": [["type": "text", "text": text]]]]
+        let content: [JSON] = [["type": "text", "text": text]] + attachments
+        let message: JSON = ["type": "user", "message": ["role": "user", "content": content]]
         var line = try JSONSerialization.data(withJSONObject: message)
         line.append(10)
-        try input?.write(contentsOf: line)
+        // The CLI can exit without reading all of it, such as when it can't resume. What it printed
+        // says why, so a failed write is left for the events below to explain.
+        try? input?.write(contentsOf: line)
 
         guard let events else { return }
         let mine = process
         for await line in events {
             guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? JSON else { continue }
+            usage?.record(event)
             switch event["type"] as? String {
             case "system":
                 if event["subtype"] as? String == "init", let id = event["session_id"] as? String,
@@ -126,6 +143,14 @@ public final class ClaudeCode: @unchecked Sendable {
                     onSession(id)
                 }
             case "assistant":
+                if process === mine, let usage = (event["message"] as? JSON)?["usage"] as? JSON {
+                    let size = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+                        .reduce(0) { $0 + ((usage[$1] as? NSNumber)?.intValue ?? 0) }
+                    if size > 0 {
+                        contextTokens = size
+                        onContext(size)
+                    }
+                }
                 for block in (event["message"] as? JSON)?["content"] as? [JSON] ?? []
                 where block["type"] as? String == "text" {
                     if let text = block["text"] as? String, !text.isEmpty { onNote(text) }
@@ -164,5 +189,7 @@ public final class ClaudeCode: @unchecked Sendable {
         end()
         sessionID = nil
         onSession(nil)
+        contextTokens = 0
+        onContext(0)
     }
 }

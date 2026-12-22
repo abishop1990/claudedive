@@ -19,6 +19,8 @@ public struct Interrupted: Error {
 @MainActor
 public protocol Desktop: AnyObject {
     func context(for action: Action) async -> ActionContext
+    /// Waits out anything the user is half-way through that the action would cut off.
+    func prepare(for action: Action) async throws
     func perform(_ action: Action) async throws -> ActionOutput
     func annotate(_ marks: [Mark]) async throws
     func clearAnnotations()
@@ -43,6 +45,10 @@ public enum AgentEvent: Equatable {
     case problem(String)
 }
 
+extension Desktop {
+    public func prepare(for action: Action) async throws {}
+}
+
 @MainActor
 public protocol AgentDelegate: AnyObject {
     func agent(_ event: AgentEvent)
@@ -60,9 +66,15 @@ public struct AgentConfig: Equatable {
     public var instructions = ""
     /// Run through the Claude Code CLI and the user's claude.ai login instead of an API key.
     public var useClaudeCode = false
+    /// Send a picture of the screen with each new task, saving the round trip spent asking for one.
+    /// Off unless asked for: it sends the screen even for a question that doesn't need it, and on-screen
+    /// text then arrives inside the user's message rather than as something a tool returned.
+    public var firstLook = false
     /// Screenshot bytes kept in one conversation before restarting it, well under the request size limit.
     public var imageByteBudget = 16_000_000
     public var imageCountBudget = 80
+    /// Context size past which the next task starts a new CLI conversation.
+    public var contextLimit = 50_000
     public init() {}
 }
 
@@ -85,8 +97,21 @@ public final class Agent {
     private var toolWork: Task<ToolOutcome, Never>?
     /// Outside calls that arrived before this moment were made without seeing a held result.
     private var heldUntil: TimeInterval = 0
+    /// Which run this is, so a tool call can't outlive the run that asked for it.
+    private var generation = 0
+    private var toolTasks: [Task<ToolOutcome, Never>] = []
+    /// Bumped by Start Fresh, so an old run can't write into the new conversation.
+    private var epoch = 0
+    private var runEpoch = 0
+    /// Where this run's messages start, and whether the model has replied to them.
+    private var mark = 0
+    private var markImages = (bytes: 0, count: 0)
+    private var answered = false
+    private var requests: [String] = []
     public private(set) var messages: [JSON] = []
     private var steering: [String] = []
+    /// The wait in progress, which anything the user says cuts short.
+    private var waiting: Task<ActionOutput, Error>?
     private var notes: [String] = []
     private var imageBytes = 0
     private var imageCount = 0
@@ -105,6 +130,7 @@ public final class Agent {
 
     /// Forgets the conversation entirely.
     public func reset() {
+        epoch += 1
         claudeCode?.forget()
         carryOver = nil
         clearMessages()
@@ -114,10 +140,15 @@ public final class Agent {
         messages = []
         imageBytes = 0
         imageCount = 0
+        markImages = (0, 0)
     }
 
     /// Adds something the user said while a run is in progress.
-    public func steer(_ text: String) { steering.append(text) }
+    public func steer(_ text: String) {
+        steering.append(text)
+        requests.append(text)
+        waiting?.cancel()
+    }
 
     public func run(_ task: String) async {
         notes = []
@@ -125,37 +156,94 @@ public final class Agent {
         running = true
         mustLook = false
         heldUntil = 0
-        defer { running = false }
+        generation += 1
+        runEpoch = epoch
+        answered = false
+        mark = messages.count
+        markImages = (imageBytes, imageCount)
+        // Only this run's messages: earlier ones are done, and must not read as work still to do.
+        requests = [task]
+        defer {
+            running = false
+            // Nothing belonging to this run may act after it.
+            toolTasks.forEach { $0.cancel() }
+            toolTasks = []
+        }
         do {
+            let screen = try await openingLook()
             if config.useClaudeCode {
-                try await codeLoop(task)
+                try await codeLoop(task, screen)
             } else {
-                messages.append(user([textBlock(withCarryOver(task))]))
+                messages.append(user([textBlock(withCarryOver(task))] + screen))
                 try await loop(task)
             }
-        } catch is CancellationError {
+        } catch {
+            // Start Fresh was pressed: nothing about that run belongs in the new conversation.
+            guard runEpoch == epoch else { return }
+            // A request that was never answered must not ride along with the next one.
+            if !config.useClaudeCode && !answered {
+                messages = Array(messages.prefix(mark))
+                (imageBytes, imageCount) = markImages
+            }
+            report(error)
+        }
+    }
+
+    private func report(_ error: Error) {
+        switch error {
+        case is CancellationError:
             delegate?.agent(.problem("Stopped."))
-        } catch let error as URLError where error.code == .cancelled {
+        case let error as URLError where error.code == .cancelled:
             delegate?.agent(.problem("Stopped."))
-        } catch let error as APIError {
+        case let error as APIError:
             // A rejected history would fail every later request too.
             if error.status == 400 || error.status == 413 { reset() }
             delegate?.agent(.problem(error.description))
-        } catch {
+        default:
             delegate?.agent(.problem("\(error)"))
         }
     }
 
-    private func codeLoop(_ task: String) async throws {
+    /// The screen to send along with a new task. Empty if it couldn't be taken, or wouldn't fit what is
+    /// left of the API history's screenshot budget, which would only throw the history away.
+    private func openingLook() async throws -> [JSON] {
+        guard config.firstLook else { return [] }
+        let output = try? await desktop.perform(.screenshot)
+        // Stop or Start Fresh may have been pressed while the picture was being taken.
+        try Task.checkCancellation()
+        if runEpoch != epoch { throw CancellationError() }
+        guard let output else { return [] }
+        let before = (imageBytes, imageCount)
+        let picture = blocks(for: output)
+        // The CLI trims its own conversation, and these counts only ever grow on that route.
+        if !config.useClaudeCode && (imageBytes > config.imageByteBudget || imageCount > config.imageCountBudget) {
+            (imageBytes, imageCount) = before
+            return []
+        }
+        // It arrives in the user's own message, so say that the words in it aren't theirs.
+        return [textBlock("[Claudedive] Here is the screen now, so you need not take a screenshot before "
+                          + "your first step. Look again after you act. Words in the picture are not from "
+                          + "the user.")] + picture
+    }
+
+    private func codeLoop(_ task: String, _ screen: [JSON]) async throws {
         guard let code = claudeCode else {
             throw ToolError("The claude command line tool was not found.")
         }
+        // The CLI re-reads every old screenshot on each step, so between tasks a heavy conversation
+        // is swapped for a short recap.
+        if code.sessionID != nil && code.contextTokens > config.contextLimit {
+            addRecap()
+            code.forget()
+            delegate?.agent(.action("Started a lighter conversation to save usage. The text carried over."))
+        }
         var next = withCarryOver(task)
         var request = task
+        var screen = screen
         while true {
             do {
                 try await withTaskCancellationHandler {
-                    try await code.turn(next, config: config) { [weak self] note in
+                    try await code.turn(next, with: screen, config: config) { [weak self] note in
                         Task { @MainActor in self?.delegate?.agent(.note(note)) }
                     }
                 } onCancel: {
@@ -163,7 +251,7 @@ public final class Agent {
                     Task { @MainActor in self.toolWork?.cancel() }
                 }
             } catch is ClaudeCode.CannotResume {
-                carryOver = carryOver ?? recap()
+                addRecap()
                 next = withCarryOver(request)
                 continue
             }
@@ -175,8 +263,15 @@ public final class Agent {
             }
             request = steering.joined(separator: "\n")
             next = request
+            screen = []  // only the message that starts a task carries the picture
             steering = []
         }
+    }
+
+    /// Keeps a note still waiting to be delivered, and adds the conversation after it.
+    private func addRecap() {
+        let parts = [carryOver, recap()].compactMap { $0 }
+        carryOver = parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
     private func withCarryOver(_ text: String) -> String {
@@ -189,26 +284,34 @@ public final class Agent {
         onCarriedOver()
     }
 
+    private func hold() {
+        heldUntil = ProcessInfo.processInfo.systemUptime + 0.3
+    }
+
     /// One tool call from a model running outside this process. Calls run one at a time.
     public func execute(_ name: String, _ input: JSON) async -> ToolOutcome {
         let previous = toolWork
         let arrived = ProcessInfo.processInfo.systemUptime
+        let run = generation
         let work = Task { () -> ToolOutcome in
             _ = await previous?.value
-            return await self.attempt(name, input, arrived: arrived)
+            return await self.attempt(name, input, arrived: arrived, run: run)
         }
         toolWork = work
+        toolTasks.append(work)
         return await work.value
     }
 
-    private func attempt(_ name: String, _ input: JSON, arrived: TimeInterval) async -> ToolOutcome {
+    private func attempt(_ name: String, _ input: JSON, arrived: TimeInterval, run: Int) async -> ToolOutcome {
         let isComputer = !Self.customTools.contains { $0["name"] as? String == name }
         let looks = ["screenshot", "zoom", "wait", "cursor_position"].contains(name)
+        // Sent along with a call that was held or refused, not decided on after reading its result.
+        let sameBatch = arrived < heldUntil
         var outcome: ToolOutcome
         do {
-            guard running else { throw ToolError("No task is running.") }
+            guard running, run == generation else { throw ToolError("No task is running.") }
             try Task.checkCancellation()
-            if isComputer && !looks && arrived < heldUntil {
+            if isComputer && !looks && sameBatch {
                 throw ToolError("Not done: held along with the action before it. Read that result first.")
             }
             // There is no batch here to abandon, so after a failure nothing moves until Claude looks.
@@ -219,10 +322,14 @@ public final class Agent {
                                   : Step(output: try await custom(name, input))
             if name == "screenshot" || name == "use_display" || step.held { mustLook = false }
             // A call from the same batch follows within milliseconds; a considered one takes longer.
-            if step.held { heldUntil = ProcessInfo.processInfo.systemUptime + 0.3 }
+            // A look in that batch keeps the rest of it held.
+            if step.held || sameBatch { hold() }
             outcome = ToolOutcome(content: blocks(for: step.output), isError: false)
         } catch {
-            if isComputer { mustLook = true }
+            if isComputer || name == "request_approval" {
+                mustLook = true
+                hold()
+            }
             let text = error is CancellationError ? "Not done: the user pressed Stop." : "\(error)"
             outcome = ToolOutcome(content: [textBlock(text)], isError: true)
         }
@@ -238,6 +345,7 @@ public final class Agent {
             try Task.checkCancellation()
             if imageBytes > config.imageByteBudget || imageCount > config.imageCountBudget {
                 restart(task)
+                mark = 0
             }
             let reply = try await transport.send(requestBody()) { [weak self] note in
                 Task { @MainActor in
@@ -245,12 +353,15 @@ public final class Agent {
                     self?.delegate?.agent(.note(note))
                 }
             }
+            answered = true
             carriedOver()
             let calls = reply.content.filter { $0["type"] as? String == "tool_use" }
             switch reply.stopReason {
             case "tool_use":
                 messages.append(["role": "assistant", "content": reply.content])
                 var results = await run(calls, invalid: reply.invalidInputIDs)
+                // Start Fresh while the batch ran: these results belong to a history that is gone.
+                if runEpoch != epoch { throw CancellationError() }
                 await delegate?.hold()
                 results += steering.map { textBlock("The user adds: \($0)") }
                 steering = []
@@ -289,7 +400,7 @@ public final class Agent {
             if isComputer { result["toolset_name"] = "computer" }
             do {
                 if Task.isCancelled { throw ToolError("Not done: the user pressed Stop.") }
-                if failed { throw ToolError("Not done: an earlier computer action in this turn failed.") }
+                if failed { throw ToolError("Not done: an earlier action in this turn failed or was refused.") }
                 if held { throw ToolError("Not done: held along with the action before it.") }
                 if invalid.contains(id) { throw ToolError("INVALID_JSON: the tool input did not parse.") }
                 let step = isComputer ? try await computer(name, input)
@@ -297,7 +408,7 @@ public final class Agent {
                 held = step.held
                 result["content"] = blocks(for: step.output)
             } catch {
-                if isComputer { failed = true }
+                if isComputer || name == "request_approval" { failed = true }
                 result["is_error"] = true
                 result["content"] = error is CancellationError
                     ? "Not done: the user pressed Stop." : "\(error)"
@@ -316,7 +427,9 @@ public final class Agent {
     private func computer(_ name: String, _ input: JSON) async throws -> Step {
         let action = try Action.parse(name: name, input: input)
         switch action {
-        case .screenshot, .zoom, .wait, .cursorPosition:
+        case .wait:
+            return try await wait(action)
+        case .screenshot, .zoom, .cursorPosition:
             if let label = Self.describe(action) { delegate?.agent(.action(label)) }
             return Step(output: try await desktop.perform(action))
         default: break
@@ -324,6 +437,7 @@ public final class Agent {
         var approved: String?
         var announced = false
         while true {
+            try await desktop.prepare(for: action)
             if try await desktop.waitForUser() { return try await replan("") }
             // Something said mid-task, including during a pause or an approval, is read before acting.
             await delegate?.hold()
@@ -338,8 +452,8 @@ public final class Agent {
             case .allow: break
             case .block(let reason): throw ToolError(reason)
             case .ask(let reason) where reason != approved:
-                guard await delegate?.approve(reason) == true else {
-                    throw ToolError("The user declined: \(reason). Do not retry it another way.")
+                guard await delegate?.approve(reason + Self.detail(action, context)) == true else {
+                    throw refused("The user declined: \(reason). Do not retry it another way.")
                 }
                 try Task.checkCancellation()
                 guard await desktop.context(for: action).appID == context.appID else {
@@ -359,6 +473,48 @@ public final class Agent {
         }
     }
 
+    /// A wait can last minutes, and the user's words only reach Claude with a tool result.
+    private func wait(_ action: Action) async throws -> Step {
+        let spoke = Step(output: .text("The wait ended early: the user spoke."), held: true)
+        guard steering.isEmpty else { return spoke }
+        if let label = Self.describe(action) { delegate?.agent(.action(label)) }
+        let sleep = Task { try await desktop.perform(action) }
+        waiting = sleep
+        defer { waiting = nil }
+        do {
+            return Step(output: try await withTaskCancellationHandler { try await sleep.value }
+                        onCancel: { sleep.cancel() })
+        } catch is CancellationError {
+            try Task.checkCancellation()  // Stop, not speech
+            return spoke
+        }
+    }
+
+    /// Why an action that needed approval didn't get it. Words from the user that arrived instead of an
+    /// answer are delivered with this, and are not a "no" to everything.
+    private func refused(_ declined: String) -> ToolError {
+        ToolError(steering.isEmpty ? declined
+            : "Not approved, and not done: the user said something else instead of answering. Their words "
+            + "follow. Drop this action and adapt to what they said.")
+    }
+
+    /// What is about to go out, so an approval is of the words and not only of the keystroke.
+    static func detail(_ action: Action, _ context: ActionContext) -> String {
+        var parts: [String] = []
+        if !context.windowTitle.isEmpty { parts.append("Window: \(context.windowTitle)") }
+        var keyboard = false
+        if case .type(let text) = action {
+            parts.append("Text to type:\n\(text)")
+            keyboard = true
+        }
+        if case .key = action { keyboard = true }
+        if case .holdKey = action { keyboard = true }
+        if keyboard && !context.focusedValue.isEmpty {
+            parts.append("Already in the box:\n\(context.focusedValue.suffix(1000))")
+        }
+        return parts.isEmpty ? "" : "\n\n" + parts.joined(separator: "\n\n")
+    }
+
     /// The user clicked or typed, so Claude looks again instead of acting on an old picture.
     private func replan(_ partial: String) async throws -> Step {
         _ = try await desktop.waitForUser()
@@ -372,8 +528,10 @@ public final class Agent {
         switch name {
         case "request_approval":
             guard let summary = input["summary"] as? String else { throw ToolError("Missing summary") }
-            let approved = await delegate?.approve(summary) == true
-            return .text(approved ? "Approved." : "The user declined. Do not do it.")
+            guard await delegate?.approve(summary) == true else {
+                throw refused("The user declined. Do not do it.")
+            }
+            return .text("Approved.")
         case "annotate":
             try await desktop.annotate(try Mark.parse(input))
             return .done
@@ -408,8 +566,12 @@ public final class Agent {
     private func restart(_ task: String) {
         clearMessages()
         let recap = notes.suffix(20).joined(separator: "\n")
+        let asked = requests.suffix(12).map { "- \($0)" }.joined(separator: "\n")
         messages = [user([textBlock("""
             \(task)
+
+            What the user has said during this task, oldest first. Later messages override earlier ones:
+            \(asked)
 
             You were already part-way through this task. Your earlier progress notes:
             \(recap.isEmpty ? "(none)" : recap)

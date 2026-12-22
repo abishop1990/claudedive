@@ -168,16 +168,29 @@ final class FakeDesktop: Desktop, AgentDelegate {
     var asked: [String] = []
     var events: [AgentEvent] = []
     var label = ""
+    var app = ""
     var allow = false
+    var approvalDelay: UInt64 = 0
+    /// Waits take as long as they ask, as on a real Mac.
+    var sleeps = false
+    var onPrepare: (() -> Void)?
+    func prepare(for action: Action) async throws {
+        onPrepare?()
+        onPrepare = nil
+    }
     func context(for action: Action) async -> ActionContext { context_(label) }
     private func context_(_ label: String) -> ActionContext {
         var c = ActionContext()
         c.targetLabel = label
+        c.appID = app
         return c
     }
     func perform(_ action: Action) async throws -> ActionOutput {
         if action != .screenshot && !interrupts.isEmpty { throw interrupts.removeFirst() }
         performed.append(action)
+        if sleeps, case .wait(let seconds) = action {
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
         return action == .screenshot ? .image(current) : .done
     }
     var image = Data(repeating: 1, count: 300)
@@ -208,6 +221,7 @@ final class FakeDesktop: Desktop, AgentDelegate {
     }
     func agent(_ event: AgentEvent) { events.append(event) }
     func approve(_ reason: String) async -> Bool {
+        if approvalDelay > 0 { try? await Task.sleep(nanoseconds: approvalDelay) }
         asked.append(reason)
         onApprove?()
         return allow
@@ -474,16 +488,271 @@ store.retireHandoff()
 check(store.handoff == nil, "handoff delivered once")
 check(History.carryOver(handoff: nil, lines: []) == nil, "nothing to carry")
 
+// A refusal stops what was sent with it, on both routes.
+@MainActor func wasClicked(_ desk: FakeDesktop) -> Bool {
+    desk.performed.contains { if case .click = $0 { return true }; return false }
+}
+func toolUse(_ id: String, _ name: String, _ input: JSON, computer: Bool = true) -> JSON {
+    var call: JSON = ["type": "tool_use", "id": id, "name": name, "input": input]
+    if computer { call["toolset_name"] = "computer" }
+    return call
+}
+func history(_ body: JSON) -> String {
+    String(decoding: try! JSONSerialization.data(withJSONObject: body["messages"] ?? []), as: UTF8.self)
+}
+let spot: JSON = ["coordinate": [5, 5]]
+let ending = Reply(content: [], stopReason: "end_turn")
+@MainActor func apiAgent(_ replies: [Reply], _ config: AgentConfig = AgentConfig()) -> (Agent, FakeDesktop, FakeTransport) {
+    let desk = FakeDesktop()
+    let transport = FakeTransport(replies)
+    let agent = Agent(config: config, transport: transport, desktop: desk)
+    agent.delegate = desk
+    return (agent, desk, transport)
+}
+
+var (api, apiDesk, wire) = apiAgent([Reply(content: [
+    toolUse("a", "request_approval", ["summary": "Delete the files"], computer: false),
+    toolUse("b", "screenshot", [:]), toolUse("c", "left_click", spot)], stopReason: "tool_use"), ending])
+await api.run("x")
+check(!wasClicked(apiDesk) && apiDesk.asked == ["Delete the files"], "a refusal stops the batch")
+
+// The same through the tool server, where the batch arrives as separate calls.
+let held = scratch.appendingPathComponent("claude-wait")
+@MainActor func cliRun(lasting seconds: Int = 4) async throws -> (Agent, FakeDesktop, Task<Void, Never>) {
+    try "#!/bin/sh\nread line\nsleep \(seconds)\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\nread line\n"
+        .write(to: held, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: held.path)
+    let desk = FakeDesktop()
+    let agent = Agent(config: viaCode, transport: FakeTransport([]), desktop: desk)
+    agent.delegate = desk
+    agent.claudeCode = ClaudeCode(executable: held.path, socket: "/nowhere", directory: scratch)
+    let task = Task { await agent.run("x") }
+    try await Task.sleep(nanoseconds: 300_000_000)
+    return (agent, desk, task)
+}
+var (cli, cliDesk, cliTask) = try await cliRun()
+var sent_: [Task<ToolOutcome, Never>] = []
+for (name, input) in [("request_approval", ["summary": "Delete the files"] as JSON), ("screenshot", [:]),
+                      ("left_click", spot)] {
+    sent_.append(Task { [cli] in await cli.execute(name, input) })
+    try await Task.sleep(nanoseconds: 2_000_000)
+}
+let first_ = await sent_[0].value, second_ = await sent_[1].value, third_ = await sent_[2].value
+check(first_.isError && !second_.isError && third_.isError && !wasClicked(cliDesk), "a refusal stops the batch over MCP")
+try await Task.sleep(nanoseconds: 500_000_000)
+_ = await cli.execute("screenshot", [:])
+_ = await cli.execute("left_click", spot)
+check(wasClicked(cliDesk), "a considered next step still works")
+cliTask.cancel()
+await cliTask.value
+
+// A call can't act once the run that asked for it has ended, even if the card is answered later.
+(cli, cliDesk, cliTask) = try await cliRun(lasting: 1)
+cliDesk.label = "Delete"
+cliDesk.allow = true
+cliDesk.approvalDelay = 2_000_000_000
+let late = await cli.execute("left_click", spot)
+await cliTask.value
+let after = await cli.execute("left_click", spot)
+check(late.isError && after.isError && !wasClicked(cliDesk), "nothing acts after a run ends")
+
+// Anything said ends a wait, so the words don't sit until it runs out.
+(cli, cliDesk, cliTask) = try await cliRun()
+cliDesk.sleeps = true
+let waiting = Task { [cli] in await cli.execute("wait", ["duration": 3]) }
+try await Task.sleep(nanoseconds: 200_000_000)
+var spokeAt = Date()
+cli.steer("STATUS-PAGE")
+let cut = await waiting.value
+check(Date().timeIntervalSince(spokeAt) < 1 && !cut.isError && "\(cut.content)".contains("STATUS-PAGE"),
+      "speech ends a wait")
+spokeAt = Date()
+cli.steer("ALREADY-SAID")
+let skipped = await cli.execute("wait", ["duration": 3])
+check(Date().timeIntervalSince(spokeAt) < 1 && "\(skipped.content)".contains("ALREADY-SAID"),
+      "a wait doesn't start over unread words")
+let stoppedWait = Task { [cli] in await cli.execute("wait", ["duration": 3]) }
+try await Task.sleep(nanoseconds: 200_000_000)
+spokeAt = Date()
+cliTask.cancel()
+let ended = await stoppedWait.value
+check(Date().timeIntervalSince(spokeAt) < 1 && ended.isError, "Stop still ends a wait")
+await cliTask.value
+
+// What is being approved is shown.
+(api, apiDesk, wire) = apiAgent([Reply(content: [toolUse("a", "type", ["text": "rm -rf notes\n"])],
+                                       stopReason: "tool_use"), ending])
+apiDesk.app = "com.apple.Terminal"
+await api.run("x")
+check(apiDesk.asked.first?.contains("rm -rf notes") == true, "the card shows the text")
+
+// A correction typed while Claude waits for the bar holds the action.
+(api, apiDesk, wire) = apiAgent([Reply(content: [toolUse("a", "key", ["text": "Return"])], stopReason: "tool_use"), ending])
+apiDesk.onPrepare = { [unowned api] in api.steer("don't send it") }
+await api.run("x")
+check(apiDesk.performed.isEmpty && history(wire.bodies.last!).contains("don't send it"), "a late correction holds")
+
+// API history: corrections survive a restart, unanswered requests don't come back, Start Fresh is clean.
+var tiny = AgentConfig()
+tiny.imageCountBudget = 0
+(api, apiDesk, wire) = apiAgent([Reply(content: [toolUse("a", "screenshot", [:])], stopReason: "tool_use"), ending], tiny)
+apiDesk.onHold = { [unowned api] in api.steer("JUST-DRAFT-IT") }
+await api.run("write the mail")
+check(history(wire.bodies.last!).contains("JUST-DRAFT-IT"), "a restart keeps corrections")
+(api, apiDesk, wire) = apiAgent([done, Reply(content: [toolUse("a", "screenshot", [:])], stopReason: "tool_use"),
+                                 done], tiny)
+await api.run("RUN-THE-MIGRATION")
+apiDesk.onHold = { [unowned api] in api.steer("then stop") }
+await api.run("open notes")
+check(history(wire.bodies.last!).contains("then stop") && !history(wire.bodies.last!).contains("- RUN-THE-MIGRATION"),
+      "a restart doesn't ask for earlier work again")
+
+final class Flaky: Transport {
+    var bodies: [JSON] = []
+    func send(_ body: JSON, onNote: @escaping (String) -> Void) async throws -> Reply {
+        bodies.append(body)
+        if bodies.count == 1 { throw URLError(.notConnectedToInternet) }
+        return Reply(content: [], stopReason: "end_turn")
+    }
+}
+let flaky = Flaky()
+let offline = Agent(config: AgentConfig(), transport: flaky, desktop: apiDesk)
+await offline.run("DELETE-THOSE-FILES")
+await offline.run("what time is it")
+check(!history(flaky.bodies.last!).contains("DELETE-THOSE-FILES"), "a failed request is not resent")
+
+(api, apiDesk, wire) = apiAgent([Reply(content: [toolUse("a", "left_click", spot)], stopReason: "tool_use"), ending])
+var clearing: Task<Void, Never>!
+apiDesk.onHold = { [unowned api, unowned apiDesk] in
+    _ = apiDesk
+    clearing.cancel()
+    api.reset()
+}
+clearing = Task { await api.run("click") }
+await clearing.value
+await api.run("next thing")
+check(!history(wire.bodies.last!).contains("tool_result"), "start fresh mid-task leaves nothing behind")
+check(!apiDesk.events.contains(.problem("Stopped.")), "and says nothing in the new conversation")
+
+// Return onto a button, and our own shortcuts.
+func verdict(_ name: String, _ input: JSON, _ change: (inout ActionContext) -> Void) -> Verdict {
+    var context = ActionContext()
+    context.appID = "com.apple.Notes"
+    change(&context)
+    return Safety.evaluate(try! Action.parse(name: name, input: input), context)
+}
+func asks(_ v: Verdict) -> Bool { if case .ask = v { return true }; return false }
+check(asks(verdict("type", ["text": "\n"]) { $0.focusedLabel = "Delete"; $0.focusedRole = "AXButton" }), "typed Return on Delete")
+check(asks(verdict("key", ["text": "Return"]) { $0.defaultButton = "Delete" }), "Return presses the default button")
+check(asks(verdict("type", ["text": "name\n"]) { $0.defaultButton = "Send"; $0.focusedRole = "AXTextField" }), "typed into a dialog")
+check(verdict("type", ["text": "a\nb"]) { $0.defaultButton = "Send"; $0.focusedRole = "AXTextArea" } == .allow, "a new line in a text area")
+check(verdict("key", ["text": "Return"]) { $0.defaultButton = "OK" } == .allow, "a harmless default")
+for combo in ["ctrl+alt+space", "ctrl+alt+period", "ctrl+alt+."] {
+    if case .block = verdict("key", ["text": combo], { _ in }) {} else { check(false, "own shortcut \(combo)") }
+}
+
+// A heavy CLI conversation is replaced between tasks, keeping the text.
+try? FileManager.default.removeItem(at: log)
+(first, code, desk) = restarted("abc")
+code.end()
+let heavyDesk = FakeDesktop()
+let heavyCode = ClaudeCode(executable: recorder.path, socket: "/nowhere", directory: scratch, sessionID: "abc",
+                           contextTokens: 80_000)
+let heavy = Agent(config: viaCode, transport: FakeTransport([]), desktop: heavyDesk)
+heavy.delegate = heavyDesk
+heavy.claudeCode = heavyCode
+heavy.recap = { "RECAP-OF-EARLIER" }
+heavy.carryOver = "THE-HANDOFF-NOTE"
+await heavy.run("next")
+check(!launches().contains("--resume") && launches().contains("RECAP-OF-EARLIER") && heavyCode.contextTokens == 0,
+      "a heavy conversation starts lighter")
+check(launches().contains("THE-HANDOFF-NOTE"), "and keeps a note still waiting")
+heavyCode.end()
+
+// Token counts are recorded without any content, and old ones are dropped.
+let usageFile = scratch.appendingPathComponent("usage/usage.jsonl")
+try FileManager.default.createDirectory(at: usageFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+try "{\"type\":\"result\",\"time\":\"2020-01-01T00:00:00Z\",\"output_tokens\":1}\n"
+    .write(to: usageFile, atomically: true, encoding: .utf8)
+let counted = scratch.appendingPathComponent("claude-usage")
+try """
+    #!/bin/sh
+    read line
+    echo '{"type":"assistant","session_id":"s1","message":{"id":"m1","model":"x","content":[{"type":"text","text":"SECRET-WORDS"}],"usage":{"input_tokens":7,"output_tokens":1}}}'
+    echo '{"type":"result","subtype":"error","is_error":true,"session_id":"s1","result":"SECRET-WORDS","usage":{"output_tokens":42}}'
+    read line
+    """.write(to: counted, atomically: true, encoding: .utf8)
+try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: counted.path)
+let meter = ClaudeCode(executable: counted.path, socket: "/nowhere", directory: scratch, usageFile: usageFile)
+try? await meter.turn("SECRET-WORDS", config: viaCode, onNote: { _ in })
+let recorded = (try? String(contentsOf: usageFile, encoding: .utf8)) ?? ""
+check(recorded.contains("\"id\":\"m1\"") && recorded.contains("\"output_tokens\":42"), "usage recorded, errors too")
+check(!recorded.contains("SECRET") && !recorded.contains("2020-01-01"), "no content, old lines dropped")
+let unwritable = ClaudeCode(executable: counted.path, socket: "/nowhere", directory: scratch,
+                            usageFile: URL(fileURLWithPath: "/dev/null/no"))
+var reason = ""
+do { try await unwritable.turn("x", config: viaCode, onNote: { _ in }) } catch { reason = "\(error)" }
+check(reason.contains("SECRET-WORDS"), "a failed write doesn't change the turn")
+
+// Spoken answers to a prompt.
+for words in ["allow", "Allow.", "allow it", "yes, allow"] { check(Utterance.isYes(words), "yes: \(words)") }
+for words in ["yes", "ok", "don't allow", "allow me to explain", "do not allow", "allow no"] {
+    check(!Utterance.isYes(words), "not yes: \(words)")
+}
+var answer_ = Utterance()
+answer_.hear("Allow", at: 100)
+check(answer_.began == 100 && answer_.take(at: 100.9) == nil && answer_.take(at: 101.1) == "Allow", "quick answer")
+check(VoiceApproval.refusal(enabled: true, began: 12, shown: 10, lastSound: nil) == nil, "allowed by voice")
+check(VoiceApproval.refusal(enabled: true, began: 20, shown: 10, lastSound: 11) == nil, "after the beep")
+check(VoiceApproval.refusal(enabled: false, began: 12, shown: 10, lastSound: nil) != nil, "off by default")
+check(VoiceApproval.refusal(enabled: true, began: 9, shown: 10, lastSound: nil) != nil, "said before the prompt")
+check(VoiceApproval.refusal(enabled: true, began: 10.5, shown: 10, lastSound: nil) != nil, "too soon to be an answer")
+check(VoiceApproval.refusal(enabled: true, began: 20, shown: 10, lastSound: 19) != nil, "something was playing")
+check(VoiceApproval.refusal(enabled: true, began: 20, shown: 10, lastSound: 20.8) != nil, "playing while said")
+
+// Claudedive's own voice coming back through the microphone.
+check(Utterance.isEcho("need your OK", of: "I need your OK."), "echo of the prompt")
+check(Utterance.isEcho("I need your ok", of: "I need your OK."), "echo of all of it")
+check(!Utterance.isEcho("open the tracker", of: "I need your OK."), "not an echo")
+check(!Utterance.isEcho("you", of: "I need your OK."), "whole words only")
+check(!Utterance.isEcho("allow", of: ""), "nothing was said")
+
+// While a prompt is up, only "allow" approves.
+for words in ["um allow", "uh, allow it"] { check(Utterance.isYes(words), "allow after a noise: \(words)") }
+for words in ["um", "uh, hmm"] { check(Utterance.isNoise(words), "noise: \(words)") }
+for words in ["ok", "yes", "sure", "allow"] { check(!Utterance.isNoise(words), "a word: \(words)") }
+check(VoiceApproval.refusal(enabled: true, began: 11.2, shown: 10, lastSound: 10.7) == nil, "soon after the beep")
+
+// Other words instead of an answer: the action is dropped and Claude gets the words.
+var (aside, asideDesk, asideWire) = apiAgent([Reply(content: [
+    toolUse("a", "request_approval", ["summary": "Delete the files"], computer: false),
+    toolUse("b", "left_click", spot)], stopReason: "tool_use"), ending])
+asideDesk.onApprove = { aside.steer("open the tracker instead") }
+await aside.run("x")
+let afterAside = history(asideWire.bodies.last ?? [:])
+check(!wasClicked(asideDesk), "the pending action is dropped")
+check(afterAside.contains("something else instead of answering") && afterAside.contains("open the tracker instead"),
+      "the new words reach Claude with the refusal")
+check(!afterAside.contains("The user declined"), "not reported as a flat no")
+
+check(Utterance.isMute("Stop listening.") && Utterance.isMute("mute"), "mic off by voice")
+check(!Utterance.isMute("mute the video") && !Utterance.isStop("stop listening"), "other requests are not mic off")
+
+await checkSideTalk()
+await firstLookChecks()
+
 // Optional, uses your Claude plan: the real CLI, through the real socket, clicking a fake screen.
 if CommandLine.arguments.contains("--live") {
     let screen = FakeDesktop()
     screen.image = redSquare(width: 1366, height: 883, centre: CGPoint(x: 1017, y: 231))
-    let live = Agent(config: viaCode, transport: FakeTransport([]), desktop: screen)
+    var looking = viaCode
+    looking.firstLook = true
+    let live = Agent(config: looking, transport: FakeTransport([]), desktop: screen)
     live.delegate = screen
     let socket = ToolSocket(path: scratch.appendingPathComponent("s").path, server: ToolServer(agent: live))
     try socket.start()
     live.claudeCode = ClaudeCode(executable: ClaudeCode.installed!, socket: socket.path, directory: scratch)
-    await live.run("Take a screenshot, then left-click the centre of the red square, then stop.")
+    await live.run("Left-click the centre of the red square, then stop.")
     print("live events:", screen.events.filter { if case .action = $0 { return false }; return true })
     print("live actions:", screen.performed)
     let clicked = screen.performed.contains {

@@ -11,6 +11,10 @@ protocol OwnUI: AnyObject {
     func isStatusItem(_ point: CGPoint) -> Bool
     func stepAside(for point: CGPoint) async -> Bool
     func stepBack()
+    var holdsDraft: Bool { get }
+    /// Keystrokes would land in the bar rather than the app.
+    var hasKeyboard: Bool { get }
+    func waitingForMessage(_ on: Bool)
     func releaseKeyboard() async throws
     func marksChanged(_ present: Bool)
     func paused(_ on: Bool)
@@ -106,6 +110,20 @@ final class MacDesktop: Desktop {
     func clearAnnotations() {
         overlay.model.marks = []
         ui?.marksChanged(false)
+    }
+
+    /// Waits while the user is half-way through typing a correction in the bar, so no click or
+    /// keystroke cuts it off before Claude has read it.
+    func prepare(for action: Action) async throws {
+        if ui?.holdsDraft == true {
+            ui?.waitingForMessage(true)
+            defer { ui?.waitingForMessage(false) }
+            while ui?.holdsDraft == true { try await Task.sleep(nanoseconds: 200_000_000) }
+        }
+        switch action {
+        case .type, .key, .holdKey: try await ui?.releaseKeyboard()
+        default: break
+        }
     }
 
     func waitForUser() async throws -> Bool {
@@ -297,13 +315,7 @@ final class MacDesktop: Desktop {
             AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid),
                                          "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
-        let system = AXUIElementCreateSystemWide()
-        if let focused = element(system, kAXFocusedUIElementAttribute) {
-            context.focusedRole = attribute(focused, kAXRoleAttribute) ?? ""
-            context.webHost = webHost(focused)
-            context.focusedLabel = label(focused)
-            context.focusedIsSecure = (attribute(focused, kAXSubroleAttribute) as String?) == "AXSecureTextField"
-        }
+        readFocus(into: &context)
         if let pid = front?.processIdentifier,
            let window = element(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute) {
             context.windowTitle = attribute(window, kAXTitleAttribute) ?? ""
@@ -327,9 +339,51 @@ final class MacDesktop: Desktop {
             context.targetLabel = label(hit)
             context.targetRole = controlRole(hit)
             context.webHost = webHost(hit)
+            // A click on a background window is judged by that app's rules, not the front one's.
+            var owner: pid_t = 0
+            if let hit, !isOurs(hit), AXUIElementGetPid(hit, &owner) == .success,
+               owner != front?.processIdentifier,
+               let app = NSRunningApplication(processIdentifier: owner), app.activationPolicy == .regular {
+                context.appID = app.bundleIdentifier ?? ""
+                context.appName = app.localizedName ?? ""
+                context.windowTitle = element(hit, kAXWindowAttribute)
+                    .flatMap { attribute($0, kAXTitleAttribute) } ?? ""
+            }
             if moved { ui?.stepBack() }
         }
         return context
+    }
+
+    private func focusIsSecure() -> Bool {
+        guard let focused = element(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute) else { return false }
+        return (attribute(focused, kAXSubroleAttribute) as String?) == "AXSecureTextField"
+    }
+
+    /// A sheet's default button wins over its window's.
+    private func defaultButton(in window: AXUIElement) -> AXUIElement? {
+        let children: [AXUIElement] = attribute(window, kAXChildrenAttribute) ?? []
+        for sheet in children where (attribute(sheet, kAXRoleAttribute) as String?) == kAXSheetRole {
+            if let button = element(sheet, kAXDefaultButtonAttribute) { return button }
+        }
+        return element(window, kAXDefaultButtonAttribute)
+    }
+
+    private func readFocus(into context: inout ActionContext) {
+        let system = AXUIElementCreateSystemWide()
+        let focused = element(system, kAXFocusedUIElementAttribute)
+        var windows = [focused.flatMap { element($0, kAXWindowAttribute) }]
+        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            windows.append(element(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute))
+        }
+        if let button = windows.compactMap({ $0 }).lazy.compactMap({ self.defaultButton(in: $0) }).first {
+            context.defaultButton = label(button)
+        }
+        guard let focused else { return }
+        context.focusedRole = attribute(focused, kAXRoleAttribute) ?? ""
+        context.webHost = webHost(focused)
+        context.focusedLabel = label(focused)
+        context.focusedIsSecure = focusIsSecure()
+        if !context.focusedIsSecure { context.focusedValue = attribute(focused, kAXValueAttribute) ?? "" }
     }
 
     private func element(at point: CGPoint) -> AXUIElement? {
@@ -365,8 +419,8 @@ final class MacDesktop: Desktop {
             try await pause(0.22)
         }
         defer { if moved { ui?.stepBack() } }
-        // The user may have reached for the Mac while the pointer was on its way.
-        if !looks && (takeover.isActive(now) || takeover.acted) { throw Interrupted() }
+        // The user may have reached for the Mac, or started typing, while the pointer was on its way.
+        if !looks && (takeover.isActive(now) || takeover.acted || ui?.holdsDraft == true) { throw Interrupted() }
 
         switch action {
         case .screenshot:
@@ -432,8 +486,11 @@ final class MacDesktop: Desktop {
             try await type(text)
         case .key(let combo, let repeats):
             try await ui?.releaseKeyboard()
-            for _ in 0..<repeats {
+            for done in 0..<repeats {
                 try Task.checkCancellation()
+                if ui?.hasKeyboard == true {
+                    throw Interrupted(partial: "The key was pressed \(done) of \(repeats) times.")
+                }
                 press(combo, down: true)
                 press(combo, down: false)
                 try await pause(0.03)
@@ -486,10 +543,28 @@ final class MacDesktop: Desktop {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
         var typed = 0
+        // Tab and Return can move the focus, to a password field or onto a button.
+        var moved = false
+        var before = ActionContext()
+        readFocus(into: &before)
+        let known = Safety.returnPresses(before)  // already judged, and approved if it needed to be
+        func checkFocus(beforeReturn: Bool) throws {
+            if focusIsSecure() {
+                throw ToolError("Stopped after \(typed) characters: a password field took the focus. "
+                                + "Ask the user to type it themselves.")
+            }
+            guard moved && beforeReturn else { return }
+            var context = ActionContext()
+            readFocus(into: &context)
+            if let button = Safety.returnPresses(context), button != known {
+                throw ToolError("Stopped after \(typed) characters: Return would now activate “\(button)”. "
+                                + "Take a screenshot and do that as its own step.")
+            }
+        }
         // Moving the mouse only pauses typing; a click or key may have moved the focus, so stop.
         func yield() async throws {
             try Task.checkCancellation()
-            if try await waitForUser() {
+            if try await waitForUser() || ui?.hasKeyboard == true {
                 throw Interrupted(partial: "Only the first \(typed) characters were typed.")
             }
         }
@@ -497,8 +572,13 @@ final class MacDesktop: Desktop {
             var rest = Substring(line)
             while !rest.isEmpty {
                 try await yield()
-                let chunk = Array(String(rest.prefix(8)).utf16)
-                rest = rest.dropFirst(8)
+                try checkFocus(beforeReturn: false)
+                // A chunk ends at a Tab, so what follows is checked against where it landed.
+                var piece = rest.prefix(8)
+                if let tab = piece.firstIndex(of: "\t") { piece = piece[...tab] }
+                if piece.last == "\t" { moved = true }
+                let chunk = Array(String(piece).utf16)
+                rest = rest.dropFirst(piece.count)
                 for down in [true, false] {
                     let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
                     event?.flags = []
@@ -506,15 +586,17 @@ final class MacDesktop: Desktop {
                     post(event)
                 }
                 typed += chunk.count
-                try await pause(0.012)
+                try await pause(piece.last == "\t" ? 0.2 : 0.012)  // give a moved focus time to land
             }
             if index < lines.count - 1 {
                 try await yield()
+                try checkFocus(beforeReturn: true)
+                moved = true
                 typed += 1
                 let enter = KeyCombo(modifiers: [], code: 36, name: "return")
                 press(enter, down: true)
                 press(enter, down: false)
-                try await pause(0.03)
+                try await pause(0.2)
             }
         }
     }
