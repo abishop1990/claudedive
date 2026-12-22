@@ -126,3 +126,7 @@ it while it works, and close anything you would not want it to see.
 - `Sources/Claudedive`: capture, input, voice, hotkeys, bar and overlay
 - `Sources/claudedive-check`: checks for the core. `--live` also tests the real CLI against pretend
   screens, which spends your plan or API usage
+
+## License
+
+[MIT](LICENSE)
