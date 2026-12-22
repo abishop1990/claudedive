@@ -30,12 +30,13 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
     private var barTouched: TimeInterval = 0
     private let paces: [(String, Double)] = [("Deliberate", 2.0), ("Balanced", 1.0), ("Fast", 0.35)]
 
-    /// Off until you turn it on: anyone the microphone hears could be the one saying "allow".
+    /// Off until you turn it on: anyone the microphone hears could be the one saying "yes".
     private var voiceAllows: Bool {
         get { UserDefaults.standard.bool(forKey: "voiceAllow") }
         set { UserDefaults.standard.set(newValue, forKey: "voiceAllow") }
     }
     private var promptShown: TimeInterval = 0
+    private var voiceAllowItem: NSMenuItem!
 
     /// Talk to a pet or a person is left out. On unless you turn it off.
     private var ignoresSideTalk: Bool {
@@ -236,7 +237,9 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         _ = add("Show Bar", #selector(showPanel))
         _ = add("Start Fresh", #selector(newConversation))
         add("Speak Replies", #selector(toggleSpeech(_:))).state = speaks ? .on : .off
-        add("Allow by Voice", #selector(toggleVoiceAllow(_:))).state = voiceAllows ? .on : .off
+        voiceAllowItem = add("Allow by Voice", #selector(toggleVoiceAllow))
+        model.setVoiceAllows = { [weak self] in self?.setVoiceAllows($0) }
+        setVoiceAllows(voiceAllows)
         add("Ignore Side Talk", #selector(toggleSideTalk(_:))).state = ignoresSideTalk ? .on : .off
         add("Send Screen With Each Task", #selector(toggleFirstLook(_:))).state =
             UserDefaults.standard.bool(forKey: "firstLook") ? .on : .off
@@ -311,9 +314,21 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         applySettings()
     }
 
-    @objc private func toggleVoiceAllow(_ item: NSMenuItem) {
-        voiceAllows.toggle()
-        item.state = voiceAllows ? .on : .off
+    @objc private func toggleVoiceAllow() { setVoiceAllows(!voiceAllows) }
+
+    /// The menu item and the switch on the approval card are the same setting.
+    private func setVoiceAllows(_ on: Bool) {
+        voiceAllows = on
+        voiceAllowItem.state = on ? .on : .off
+        model.voiceAllows = on
+        if model.approval != nil { model.voiceHint = voiceHint }
+    }
+
+    /// What speaking can do about the approval that is showing.
+    private var voiceHint: String? {
+        !voice.listening ? nil
+            : voiceAllows ? "Say “yes”, “approved” or “allow”. Say anything else and it won’t be done."
+            : "Approving by voice is switched off. Say anything else and it won’t be done."
     }
 
     @objc private func toggleFirstLook(_ item: NSMenuItem) {
@@ -371,7 +386,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         let text = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         model.draft = ""
-        // While a prompt is up: "allow" approves, "no" turns it down, "stop" ends the task, and anything
+        // While a prompt is up: "yes" or "allow" approves, "no" turns it down, "stop" ends the task, and anything
         // else is a new instruction that closes the prompt with nothing approved (see send).
         if model.approval != nil && (Utterance.isYes(text) || Utterance.isNo(text)) {
             add(.user, text)
@@ -429,17 +444,16 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
     /// The menu bar icon shows a live microphone even when the panel is closed.
     private func showListening(_ on: Bool) {
         model.listening = on
-        statusItem.button?.image = NSImage(systemSymbolName: on ? "mic.fill" : "water.waves",
-                                           accessibilityDescription: "Claudedive")
+        statusItem.button?.image = StatusIcon.image(listening: on)
     }
 
     /// Speech can stop a task or turn down an approval. It can allow one only if you turned that on.
     private func heard(_ text: String, began: TimeInterval) {
-        // With a prompt up, even "ok" is an answer other than "allow". Only bare noises are ignored.
+        // With a prompt up, even "ok" is an answer, and not an approval. Only bare noises are ignored.
         if Utterance.isNoise(text) || (model.approval == nil && Utterance.isFiller(text)) { return }
         if Utterance.isMute(text) {
             add(.user, text)
-            answer(false)  // not "allow", so a waiting action is dropped
+            answer(false)  // not an approval, so a waiting action is dropped
             if voice.listening { toggleVoice() }
         } else if (model.running || judging > 0) && Utterance.isStop(text) {
             add(.user, text)
@@ -512,9 +526,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         model.approval = reason
         promptShown = ProcessInfo.processInfo.systemUptime
         voice.watchSound = true
-        model.voiceHint = !voice.listening ? nil
-            : voiceAllows ? "Say “allow”. Say anything else and it won’t be done."
-            : "Say anything else and it won’t be done."
+        model.voiceHint = voiceHint
         let approved = await withCheckedContinuation { pendingApproval = $0 }
         dropKeyboard()
         try? await Task.sleep(nanoseconds: 150_000_000)

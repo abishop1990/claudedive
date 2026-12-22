@@ -37,8 +37,9 @@ final class Hotkeys {
 // MARK: Sound
 
 enum MacAudio {
-    /// Whether another process is sending sound out: a video, a call, a notification. Our own speech
-    /// is left out, as we stop listening while we talk. Anything we can't find out counts as sound.
+    /// Whether another process is sending sound out where the microphone could hear it: a video, a
+    /// call, a notification. Headphones don't count, and our own speech is left out, as we stop
+    /// listening while we talk. Anything we can't find out counts as sound.
     static var othersArePlaying: Bool {
         guard #available(macOS 14.2, *) else { return true }
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -58,8 +59,39 @@ enum MacAudio {
             else { return false }
             address.mSelector = kAudioProcessPropertyPID
             guard AudioObjectGetPropertyData(process, &address, 0, nil, &length, &value) == noErr else { return true }
-            return pid_t(bitPattern: value) != getpid()
+            return pid_t(bitPattern: value) != getpid() && !playsOnlyToHeadphones(process)
         }
+    }
+
+    /// Goes by the devices this process is playing to, which needn't include the default output.
+    private static func playsOnlyToHeadphones(_ process: AudioObjectID) -> Bool {
+        let devices = list(process, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput)
+        return !devices.isEmpty && devices.allSatisfy { device in
+            AudioOutput.isHeadphones(
+                transport: number(device, kAudioDevicePropertyTransportType),
+                terminals: list(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput)
+                    .map { number($0, kAudioStreamPropertyTerminalType) })
+        }
+    }
+
+    private static func list(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                             _ scope: AudioObjectPropertyScope) -> [AudioObjectID] {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr else { return [] }
+        var items = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &items) == noErr else { return [] }
+        return items
+    }
+
+    /// Zero, which no kind of headphones is, if it can't be read.
+    private static func number(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32 {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : 0
     }
 }
 

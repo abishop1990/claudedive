@@ -13,6 +13,7 @@ final class PanelModel: ObservableObject {
     @Published var approval: String?
     /// How the prompt can be answered by voice, or why a spoken answer didn't count.
     @Published var voiceHint: String?
+    @Published var voiceAllows = false
     @Published var missing: [String] = []
     @Published var expanded = true
     @Published var paused = false
@@ -37,6 +38,7 @@ final class PanelModel: ObservableObject {
     var submit: () -> Void = {}
     var stop: () -> Void = {}
     var toggleMic: () -> Void = {}
+    var setVoiceAllows: (Bool) -> Void = { _ in }
     var answer: (Bool) -> Void = { _ in }
     var settingsChanged: () -> Void = {}
     var grant: () -> Void = {}
@@ -274,6 +276,11 @@ struct PanelView: View {
             Text("Allow this?").font(.system(size: size + 3, weight: .bold))
             CappedScroll(maxHeight: 220) { wrapped(reason) }
             if let hint = model.voiceHint { wrapped(hint).font(small).foregroundStyle(.secondary) }
+            if model.listening {
+                Toggle("Allow by voice from now on (anyone the microphone hears can)",
+                       isOn: Binding(get: { model.voiceAllows }, set: { model.setVoiceAllows($0) }))
+                    .font(small)
+            }
             HStack(spacing: 10) {
                 Spacer()
                 pill("Don't Allow", filled: false) { model.answer(false) }

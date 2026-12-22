@@ -7,11 +7,14 @@ import Foundation
 public final class SideTalk {
     static let model = "claude-haiku-5-5"
     static let prompt = """
-        A person has a computer assistant whose microphone is always on. They also talk to their cat, to \
-        other people in the room and to themselves. Each message is one thing the microphone heard. Say \
-        who it was said to. Answer with exactly one word: ASSISTANT if it asks for something on the \
-        computer, or answers, corrects or comments to the assistant; OTHER if it is clearly said to a \
-        pet, another person or themselves. If you are unsure, answer ASSISTANT.
+        A person has a computer assistant whose microphone is always on. They also talk to their cat and \
+        to other people in the room. Each message is one thing the microphone heard. Answer with exactly \
+        one word: OTHER or ASSISTANT. Answer OTHER only if it is clearly said to a pet or another person, \
+        or has nothing to do with the computer, their work or the assistant. Everything else is ASSISTANT, \
+        including the person thinking out loud about their work or about what the assistant said, and \
+        saying that they need a moment, want to read something or have not decided yet: the assistant \
+        needs to hear that. Judge each message on its own, whatever you answered before. If you are \
+        unsure, answer ASSISTANT.
         """
     /// The CLI keeps every message it was sent, so it is replaced before that adds up.
     static let limit = 20

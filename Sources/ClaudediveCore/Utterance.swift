@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 
 /// Gathers continuous speech recognition into whole requests: one ends only after a real pause,
@@ -31,8 +32,8 @@ public struct Utterance {
 
     /// The finished request, once nothing new has been heard for long enough. "Stop" can't wait.
     public mutating func take(at now: TimeInterval) -> String? {
-        // An answer to a prompt shouldn't wait as long as a request that may still be going.
-        let silence = Self.isStop(text) || Self.isMute(text) ? 0.7 : Self.isYes(text) ? 1.0 : Self.pause
+        // "Allow" shouldn't wait as long as a request that may still be going. "Yes" often starts one.
+        let silence = Self.isStop(text) || Self.isMute(text) ? 0.7 : Self.isAllow(text) ? 1.0 : Self.pause
         guard !text.isEmpty, now - changedAt >= silence else { return nil }
         defer { committed = []; partial = "" }
         return text
@@ -71,11 +72,26 @@ public struct Utterance {
         isStop(text) || ["no", "no no", "nope", "don't", "don't allow", "do not"].contains(normalised(text))
     }
 
-    /// Only the bare word: "allow me to explain" is not an answer.
+    private static let leadIns: Set<String> = ["yes", "yeah", "yep", "okay", "ok", "sure", "please", "let's"]
+    private static let approvals: Set<String> = [
+        "allow", "allow it", "allow that", "allow this", "approve", "approve it", "approve that",
+        "approve this", "approved", "confirm", "confirmed", "do it", "go ahead", "go ahead and allow it",
+        "go ahead and allow that", "go ahead and approve", "go ahead and approve it",
+        "go ahead and approve that",
+    ]
+
+    /// The whole answer has to be an approval: "allow me to explain" and "yes but not that one" are
+    /// not. Of the words that only lead into one, "yes" alone counts; "okay" and "yeah" are said
+    /// too readily.
     public static func isYes(_ text: String) -> Bool {
-        let words = normalised(text).split(separator: " ").filter { !noises.contains(String($0)) }
-        return ["allow", "allow it", "allow that", "yes allow", "yes allow it"]
-            .contains(words.joined(separator: " "))
+        var words = normalised(text).split(separator: " ").map(String.init).filter { !noises.contains($0) }
+        if words.last == "please" { words.removeLast() }
+        let answer = words.drop(while: leadIns.contains)
+        return answer.isEmpty ? words.contains("yes") : approvals.contains(answer.joined(separator: " "))
+    }
+
+    private static func isAllow(_ text: String) -> Bool {
+        isYes(text) && normalised(text).split(separator: " ").contains("allow")
     }
 
     /// Our own words heard back: a run of them, out of what we said.
@@ -93,7 +109,19 @@ public struct Utterance {
     }
 }
 
-/// Whether a spoken "allow" may answer the prompt that is showing. Speech recognition can't tell
+public enum AudioOutput {
+    /// Whether the microphone can't hear what is sent to this output, going by what the device says
+    /// it is. Virtual and grouped devices can pass sound on to speakers, so they never count.
+    public static func isHeadphones(transport: UInt32, terminals: [UInt32]) -> Bool {
+        let direct = [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+                      kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeBuiltIn]
+        let usbHeadphones: UInt32 = 0x0302  // some devices give the USB code instead
+        return direct.contains(transport) && !terminals.isEmpty
+            && terminals.allSatisfy { $0 == kAudioStreamTerminalTypeHeadphones || $0 == usbHeadphones }
+    }
+}
+
+/// Whether a spoken approval may answer the prompt that is showing. Speech recognition can't tell
 /// voices apart, so this only rules out what the Mac itself can know about.
 public enum VoiceApproval {
     /// Why it doesn't count, or nil if it does.
@@ -103,12 +131,12 @@ public enum VoiceApproval {
         let lastSound = lastSound.flatMap { $0 > shown + 1 ? $0 : nil }
         if !enabled {
             return "Voice can turn this down, but allowing takes a click, unless you turn on Allow by Voice "
-                + "in the menu bar."
+                + "on the approval card or in the menu bar."
         }
         if began < shown + 1 { return "That came before you could have read the prompt. Say it again." }
         if let lastSound, lastSound > began - 1.5 {
-            return "The Mac was playing sound, so that may not have been you. Say it again when it's quiet, "
-                + "or click Allow."
+            return "The Mac was playing sound that may not have been in headphones, so that may not have been "
+                + "you. Say it again when it's quiet, or click Allow."
         }
         return nil
     }

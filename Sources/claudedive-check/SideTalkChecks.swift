@@ -172,3 +172,24 @@ func checkSideTalk() async {
     check(await missing.isForClaudedive("good kitty", context: "idle", useClaudeCode: true),
           "side talk: passes on a CLI that won't start")
 }
+
+/// Uses your Claude plan. One conversation, as in the app, because earlier lines can sway later verdicts.
+@MainActor
+func checkSideTalkLive(_ executable: String) async {
+    let judge = SideTalk(transport: SideTalkTransport { says("") }, executable: executable,
+                         directory: scratch.appendingPathComponent("sidetalk-live"), timeout: 30)
+    let context = "idle. The assistant last said: A few items are on your screen. Who should review them?"
+    for (heard, mine) in [("Who's a good kitty, are you hungry?", false),
+                          ("Hang on, I need to scroll through this list", true),
+                          ("Give me a second to read this", true),
+                          ("Hey honey can you grab me a coffee while you're up", false),
+                          ("I'm still mulling these over, I have to read it all first", true),
+                          ("Let me think about who should do it", true),
+                          ("Sweetie, dinner is ready, come downstairs", false),
+                          ("Just a sec, I want to check something in that table", true),
+                          ("Okay, I am reading it now", true)] {
+        let verdict = await judge.isForClaudedive(heard, context: context, useClaudeCode: true)
+        check(verdict == mine, "live side talk: \(heard)")
+    }
+    judge.stop()
+}

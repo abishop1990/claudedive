@@ -1,4 +1,5 @@
 import ClaudediveCore
+import CoreAudio
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -695,10 +696,22 @@ do { try await unwritable.turn("x", config: viaCode, onNote: { _ in }) } catch {
 check(reason.contains("SECRET-WORDS"), "a failed write doesn't change the turn")
 
 // Spoken answers to a prompt.
-for words in ["allow", "Allow.", "allow it", "yes, allow"] { check(Utterance.isYes(words), "yes: \(words)") }
-for words in ["yes", "ok", "don't allow", "allow me to explain", "do not allow", "allow no"] {
+for words in ["allow", "Allow.", "allow it", "yes, allow", "Yes.", "yes yes", "yes please", "um, yes", "Approved.",
+              "approve it", "yeah, approved", "okay go ahead", "go ahead", "do it", "confirmed",
+              "Yeah let's go ahead and approve that"] {
+    check(Utterance.isYes(words), "yes: \(words)")
+}
+// Too easily said in passing, or more than an answer.
+for words in ["ok", "okay", "yeah", "yep", "sure", "please", "sounds good", "don't allow", "don't do it",
+              "not approved", "no go ahead", "allow me to explain", "do not allow", "allow no", "yes but not that one",
+              "yes I saw it", "go ahead without me", "is it approved", "approve the other one", "do it tomorrow"] {
     check(!Utterance.isYes(words), "not yes: \(words)")
 }
+var hedged = Utterance()
+hedged.hear("Yes", at: 100)
+check(hedged.take(at: 101.5) == nil, "a yes may be the start of a sentence")
+hedged.hear("Yes but not that one", at: 102)
+check(hedged.take(at: 105) == "Yes but not that one" && !Utterance.isYes("Yes but not that one"), "and stays whole")
 var answer_ = Utterance()
 answer_.hear("Allow", at: 100)
 check(answer_.began == 100 && answer_.take(at: 100.9) == nil && answer_.take(at: 101.1) == "Allow", "quick answer")
@@ -709,6 +722,24 @@ check(VoiceApproval.refusal(enabled: true, began: 9, shown: 10, lastSound: nil) 
 check(VoiceApproval.refusal(enabled: true, began: 10.5, shown: 10, lastSound: nil) != nil, "too soon to be an answer")
 check(VoiceApproval.refusal(enabled: true, began: 20, shown: 10, lastSound: 19) != nil, "something was playing")
 check(VoiceApproval.refusal(enabled: true, began: 20, shown: 10, lastSound: 20.8) != nil, "playing while said")
+
+// Only an output that says it is headphones can't be heard by the microphone.
+func headphones(_ transport: UInt32, _ terminals: [UInt32]) -> Bool {
+    AudioOutput.isHeadphones(transport: transport, terminals: terminals)
+}
+let (worn, aloud) = (kAudioStreamTerminalTypeHeadphones, kAudioStreamTerminalTypeSpeaker)
+for transport in [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+                  kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeBuiltIn] {
+    check(headphones(transport, [worn]), "headphones over \(transport)")
+    check(!headphones(transport, [aloud]), "speakers over \(transport)")
+}
+check(headphones(kAudioDeviceTransportTypeUSB, [0x0302]), "the USB code for headphones")
+check(!headphones(kAudioDeviceTransportTypeUSB, []), "no streams to judge by")
+check(!headphones(kAudioDeviceTransportTypeUSB, [worn, aloud]), "headphones and a speaker")
+check(!headphones(kAudioDeviceTransportTypeHDMI, [worn]) && !headphones(kAudioDeviceTransportTypeAirPlay, [worn]),
+      "a screen or AirPlay")
+check(!headphones(kAudioDeviceTransportTypeVirtual, [worn]) && !headphones(kAudioDeviceTransportTypeAggregate, [worn]),
+      "a device that can pass sound on")
 
 // Claudedive's own voice coming back through the microphone.
 check(Utterance.isEcho("need your OK", of: "I need your OK."), "echo of the prompt")
@@ -743,6 +774,7 @@ await firstLookChecks()
 
 // Optional, uses your Claude plan: the real CLI, through the real socket, clicking a fake screen.
 if CommandLine.arguments.contains("--live") {
+    await checkSideTalkLive(ClaudeCode.installed!)
     let screen = FakeDesktop()
     screen.image = redSquare(width: 1366, height: 883, centre: CGPoint(x: 1017, y: 231))
     var looking = viaCode
