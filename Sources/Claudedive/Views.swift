@@ -96,32 +96,6 @@ final class PanelModel: ObservableObject {
     }
 }
 
-/// Keeps the window where you put it while its content changes size.
-struct Placement {
-    /// Where you put the window, which a resize may have had to move it away from for a while.
-    private var home = CGRect.null
-    /// The frame the last resize left the window in. Any other frame means it has been moved since.
-    var left = CGRect.null
-
-    /// The top stays put, and so does the middle, or the left edge while the corner is being dragged.
-    /// The window is only pushed back onto the screen while it is bigger than when you put it there,
-    /// so the new part, such as the Allow button, can be reached. Parking it past an edge is fine.
-    mutating func frame(from current: CGRect, fitting size: CGSize, on visible: CGRect?,
-                        resizing: Bool) -> CGRect {
-        if current != left { home = current }
-        var frame = CGRect(x: resizing ? home.minX : (home.midX - size.width / 2).rounded(),
-                           y: home.maxY - size.height, width: size.width, height: size.height)
-        if let visible {
-            if size.width > home.width {
-                frame.origin.x = max(min(frame.origin.x, visible.maxX - size.width), visible.minX)
-            }
-            if size.height > home.height { frame.origin.y = max(frame.origin.y, visible.minY) }
-        }
-        if resizing { home = frame }  // dragging the corner is you placing it
-        return frame
-    }
-}
-
 /// Deep water: the app's own palette.
 enum Theme {
     static let tide = Color(red: 0.16, green: 0.55, blue: 0.62)

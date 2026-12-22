@@ -73,6 +73,7 @@ every action passes the same checks as below.
 | "Show me how…" | it circles, boxes, points or labels instead of clicking |
 | Text size, model, effort | the row under the status line |
 | Conversation | scroll in the bar |
+| Move the bar | drag it; it opens there next time |
 | Resize the bar | drag its bottom-right corner; double-click the corner for the usual size |
 | Compact | the arrows button in the bar; it shows the status, latest reply and message field |
 | Mic off by voice | say "stop listening" or "mute" |

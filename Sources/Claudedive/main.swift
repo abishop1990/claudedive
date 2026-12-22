@@ -14,7 +14,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
     private let voice = Voice()
     private let hotkeys = Hotkeys()
     private var panel: FloatingPanel!
-    private var placement = Placement()
+    private var placement: Placement!
     private var statusItem: NSStatusItem!
     private var desktop: MacDesktop!
     private var agent: Agent!
@@ -186,22 +186,14 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         let host = NSHostingView(rootView: PanelView(model: model))
         host.sizingOptions = []
         panel.contentView = host
-        if let visible = NSScreen.main?.visibleFrame {
-            panel.setFrameTopLeftPoint(NSPoint(x: visible.midX - model.shownWidth / 2, y: visible.maxY - 8))
-        }
+        placement = Placement(panel, width: model.shownWidth)
     }
 
     private func resizePanel(to size: CGSize) {
         guard size.width > 0, size.height > 0,
               abs(panel.frame.height - size.height) > 0.5 || abs(panel.frame.width - size.width) > 0.5
         else { return }
-        // The display under the middle of the top edge. panel.screen can name a neighbour the bar
-        // only overlaps, and keeping inside that one would move it.
-        let top = CGPoint(x: panel.frame.midX, y: panel.frame.maxY - 1)
-        let screen = NSScreen.screens.first { $0.frame.contains(top) } ?? panel.screen
-        panel.setFrame(placement.frame(from: panel.frame, fitting: size, on: screen?.visibleFrame,
-                                       resizing: model.resizing), display: true)
-        placement.left = panel.frame
+        placement.resize(to: size, byCorner: model.resizing)
     }
 
     /// Escape twice stops a task. The user's mouse and keyboard take over from Claude.
