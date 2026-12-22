@@ -86,18 +86,6 @@ final class PanelModel: ObservableObject {
         sizeChanged()
     }
 
-    /// Where the window goes for a new content size: the top stays put, and so does the middle,
-    /// or the left edge while the corner is being dragged.
-    static func frame(_ old: CGRect, fitting size: CGSize, on visible: CGRect?, keepingLeft: Bool) -> CGRect {
-        var frame = CGRect(x: keepingLeft ? old.minX : (old.midX - size.width / 2).rounded(),
-                           y: old.maxY - size.height, width: size.width, height: size.height)
-        if let visible {
-            frame.origin.x = max(min(frame.origin.x, visible.maxX - size.width), visible.minX)
-            frame.origin.y = max(frame.origin.y, visible.minY)
-        }
-        return frame
-    }
-
     var status: String {
         if approval != nil { return "Needs your OK" }
         if paused { return "Paused while you use the Mac" }
@@ -105,6 +93,32 @@ final class PanelModel: ObservableObject {
         if !hearing.isEmpty { return hearing }
         if running { return activity.isEmpty ? "Thinking…" : activity }
         return listening ? "Listening…" : "Ready"
+    }
+}
+
+/// Keeps the window where you put it while its content changes size.
+struct Placement {
+    /// Where you put the window, which a resize may have had to move it away from for a while.
+    private var home = CGRect.null
+    /// The frame the last resize left the window in. Any other frame means it has been moved since.
+    var left = CGRect.null
+
+    /// The top stays put, and so does the middle, or the left edge while the corner is being dragged.
+    /// The window is only pushed back onto the screen while it is bigger than when you put it there,
+    /// so the new part, such as the Allow button, can be reached. Parking it past an edge is fine.
+    mutating func frame(from current: CGRect, fitting size: CGSize, on visible: CGRect?,
+                        resizing: Bool) -> CGRect {
+        if current != left { home = current }
+        var frame = CGRect(x: resizing ? home.minX : (home.midX - size.width / 2).rounded(),
+                           y: home.maxY - size.height, width: size.width, height: size.height)
+        if let visible {
+            if size.width > home.width {
+                frame.origin.x = max(min(frame.origin.x, visible.maxX - size.width), visible.minX)
+            }
+            if size.height > home.height { frame.origin.y = max(frame.origin.y, visible.minY) }
+        }
+        if resizing { home = frame }  // dragging the corner is you placing it
+        return frame
     }
 }
 

@@ -14,6 +14,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
     private let voice = Voice()
     private let hotkeys = Hotkeys()
     private var panel: FloatingPanel!
+    private var placement = Placement()
     private var statusItem: NSStatusItem!
     private var desktop: MacDesktop!
     private var agent: Agent!
@@ -190,13 +191,17 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         }
     }
 
-    /// The top edge stays put as the bar grows, unless that would push the buttons off the screen.
     private func resizePanel(to size: CGSize) {
         guard size.width > 0, size.height > 0,
               abs(panel.frame.height - size.height) > 0.5 || abs(panel.frame.width - size.width) > 0.5
         else { return }
-        panel.setFrame(PanelModel.frame(panel.frame, fitting: size, on: panel.screen?.visibleFrame,
-                                        keepingLeft: model.resizing), display: true)
+        // The display under the middle of the top edge. panel.screen can name a neighbour the bar
+        // only overlaps, and keeping inside that one would move it.
+        let top = CGPoint(x: panel.frame.midX, y: panel.frame.maxY - 1)
+        let screen = NSScreen.screens.first { $0.frame.contains(top) } ?? panel.screen
+        panel.setFrame(placement.frame(from: panel.frame, fitting: size, on: screen?.visibleFrame,
+                                       resizing: model.resizing), display: true)
+        placement.left = panel.frame
     }
 
     /// Escape twice stops a task. The user's mouse and keyboard take over from Claude.
