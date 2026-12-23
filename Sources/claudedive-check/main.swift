@@ -741,6 +741,30 @@ check(!headphones(kAudioDeviceTransportTypeHDMI, [worn]) && !headphones(kAudioDe
 check(!headphones(kAudioDeviceTransportTypeVirtual, [worn]) && !headphones(kAudioDeviceTransportTypeAggregate, [worn]),
       "a device that can pass sound on")
 
+// A Bluetooth microphone is passed over when macOS selects it, whatever it is called.
+func mic(_ uid: String, _ transport: UInt32) -> InputDevice {
+    InputDevice(id: 0, uid: uid, transport: transport)
+}
+let wireless = mic("wireless", kAudioDeviceTransportTypeBluetooth)
+let lowEnergy = mic("low energy", kAudioDeviceTransportTypeBluetoothLE)
+let plugged = mic("plugged", kAudioDeviceTransportTypeUSB)
+let inside = mic("inside", kAudioDeviceTransportTypeBuiltIn)
+let docked = mic("docked", kAudioDeviceTransportTypeThunderbolt)
+let silent = [kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate,
+              kAudioDeviceTransportTypeContinuityCaptureWireless, kAudioDeviceTransportTypeUnknown]
+    .map { mic("never \($0)", $0) }
+func instead(_ system: InputDevice, _ inputs: [InputDevice], last: String? = nil) -> String? {
+    MicrophoneChoice.replacement(for: system, among: inputs, last: last)?.uid
+}
+check(instead(wireless, silent + [docked, plugged, inside]) == "inside", "the built-in one first")
+check(instead(lowEnergy, [lowEnergy, docked, plugged]) == "plugged", "then USB")
+check(instead(wireless, [wireless, docked]) == "docked", "then another wired one")
+check(instead(wireless, [wireless, inside, plugged], last: "plugged") == "plugged", "the one last used wins")
+check(instead(wireless, [wireless, inside], last: "unplugged") == "inside", "unless it has gone")
+check(instead(wireless, [wireless, lowEnergy, inside], last: "low energy") == "inside", "never another Bluetooth one")
+check(instead(wireless, [wireless, lowEnergy] + silent) == nil, "nothing wired: keep the system's")
+check(instead(plugged, [wireless, plugged, inside]) == nil, "a wired microphone is left alone")
+
 // Claudedive's own voice coming back through the microphone.
 check(Utterance.isEcho("need your OK", of: "I need your OK."), "echo of the prompt")
 check(Utterance.isEcho("I need your ok", of: "I need your OK."), "echo of all of it")

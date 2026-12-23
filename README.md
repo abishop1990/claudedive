@@ -84,7 +84,9 @@ every action passes the same checks as below.
 
 While voice is on it listens until you turn it off: 2.5 seconds of quiet sends what you said.
 Anything it hears counts, including other people, calls and videos, so turn it off around them, and
-use headphones if the Mac is playing sound. The menu bar icon shows a microphone beside the waves
+use headphones if the Mac is playing sound. It records from the Mac's input device, unless that is a
+Bluetooth one and a wired microphone is there: then it takes the wired one you used last, or else the
+built-in one, or else a USB or other wired one. The menu bar icon shows a microphone beside the waves
 while it is on. It starts off after a relaunch. Saying "no" turns down an approval. Saying "yes", "approved", "go ahead" or "allow" approves one only after you turn on **Allow by
 Voice** on the approval card or in the menu (off by default), and then only while the prompt is showing, for a short answer on its
 own, and not while the Mac is playing sound through anything but headphones. **It can't tell voices apart**, so anyone the microphone

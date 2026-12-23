@@ -85,6 +85,35 @@ enum MacAudio {
         return items
     }
 
+    /// The input to record from: the system's, unless that one is passed over.
+    static var input: AudioObjectID {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let selected = number(system, kAudioHardwarePropertyDefaultInputDevice)
+        guard selected != kAudioObjectUnknown else { return selected }
+        let inputs = list(system, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal)
+            .filter { !list($0, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput).isEmpty }
+            .map(device)
+        let current = device(selected)
+        if !MicrophoneChoice.avoids(current) { UserDefaults.standard.set(current.uid, forKey: "microphone") }
+        return MicrophoneChoice.replacement(for: current, among: inputs,
+                                            last: UserDefaults.standard.string(forKey: "microphone"))?.id
+            ?? selected
+    }
+
+    private static func device(_ id: AudioObjectID) -> InputDevice {
+        InputDevice(id: id, uid: string(id, kAudioDevicePropertyDeviceUID),
+                    transport: number(id, kAudioDevicePropertyTransportType))
+    }
+
+    private static func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr else { return "" }
+        return value.map { $0.takeRetainedValue() as String } ?? ""
+    }
+
     /// Zero, which no kind of headphones is, if it can't be read.
     private static func number(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32 {
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
@@ -120,45 +149,81 @@ private final class AudioSink: @unchecked Sendable {
 /// an input device, for instance while a permission prompt is open, and must not take the app with it.
 private final class Microphone: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.claudedive.microphone")
-    private let engine = AVAudioEngine()
+    /// Replaced on every start: an engine pointed at one device doesn't go back to following another.
+    private var engine = AVAudioEngine()
+    private var device = AudioObjectID(kAudioObjectUnknown)
     private var observer: NSObjectProtocol?
+    private var watchingInputs = false
 
     func open(into sink: AudioSink, failed: @escaping @Sendable (String) -> Void) {
         queue.async {
             guard self.observer == nil else { return }
+            // Plugging in headphones or switching input stops the engine. No delivery queue: the
+            // engine must never be left waiting for us while we wait for it. Listening before the
+            // start, as the engine can stop straight after it. Pointing an engine at a device also
+            // posts this with the engine still running, and reopening then would go round for ever.
+            self.observer = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.queue.async {
+                    guard let self, !self.engine.isRunning || MacAudio.input != self.device else { return }
+                    self.reopen(sink, failed: failed)
+                }
+            }
             do { try self.start(sink) } catch {
+                self.forget()
                 failed("Could not start the microphone: \(error.localizedDescription)")
                 return
             }
-            // Plugging in headphones or switching input stops the engine. No delivery queue: the
-            // engine must never be left waiting for us while we wait for it.
-            self.observer = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange, object: self.engine, queue: nil
-            ) { [weak self] _ in
-                self?.queue.async {
-                    guard let self, self.observer != nil else { return }
-                    self.halt()
-                    do { try self.start(sink) } catch {
-                        failed("The microphone changed and could not be reopened.")
-                    }
-                }
+            self.watchInputs(sink, failed: failed)
+        }
+    }
+
+    /// An engine held on one device says nothing when the system's choice moves, so ask CoreAudio.
+    private func watchInputs(_ sink: AudioSink, failed: @escaping @Sendable (String) -> Void) {
+        guard !watchingInputs else { return }
+        watchingInputs = true
+        for selector in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices] {
+            var address = AudioObjectPropertyAddress(mSelector: selector,
+                                                     mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue) {
+                [weak self] _, _ in
+                guard let self, self.observer != nil, MacAudio.input != self.device else { return }
+                self.reopen(sink, failed: failed)
             }
         }
+    }
+
+    private func reopen(_ sink: AudioSink, failed: @escaping @Sendable (String) -> Void) {
+        guard observer != nil else { return }
+        halt()
+        do { try start(sink) } catch { failed("The microphone changed and could not be reopened.") }
+    }
+
+    private func forget() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
     }
 
     /// Does nothing unless open: merely asking for the input node makes CoreAudio bind a device.
     func close() {
         queue.async {
-            guard let observer = self.observer else { return }
-            NotificationCenter.default.removeObserver(observer)
-            self.observer = nil
+            guard self.observer != nil else { return }
+            self.forget()
             self.halt()
         }
     }
 
     private func start(_ sink: AudioSink) throws {
+        engine = AVAudioEngine()
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
+        device = MacAudio.input
+        if device != kAudioObjectUnknown && device != input.auAudioUnit.deviceID {
+            try input.auAudioUnit.setDeviceID(device)
+        }
+        // The hardware's own format: the other side may still describe the device we moved off.
+        let format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0 else { throw ToolError("No microphone is available.") }
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in sink.append(buffer) }
