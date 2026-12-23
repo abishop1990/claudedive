@@ -62,6 +62,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         agent = Agent(transport: HTTPTransport(credential: Credentials.current), desktop: desktop)
         agent.delegate = self
         connectClaudeCode()
+        tidy()  // whatever an earlier run left behind
 
         let defaults = UserDefaults.standard
         model.model = defaults.string(forKey: "model") ?? model.model
@@ -286,6 +287,16 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         model.resumed = false
         history.retireHandoff()
         history.save([])
+        tidy()
+    }
+
+    /// Screenshots are kept only for the conversation that can still be resumed. Not while a task
+    /// runs: the CLI is writing then.
+    private func tidy() {
+        guard !model.running else { return }
+        let resumable = [agent.claudeCode?.sessionID, UserDefaults.standard.string(forKey: "cliSession")]
+        SessionCleanup.run(SessionCleanup.folder(for: folder.appendingPathComponent("session")),
+                           keeping: Set(resumable.compactMap { $0 }))
     }
 
     @objc private func setPace(_ item: NSMenuItem) {
@@ -419,6 +430,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
             desktop.finishTask()
             model.running = false
             run = nil
+            tidy()
             if !panel.isVisible { showPanel() }  // replies are never spoken, so show this one
         }
     }

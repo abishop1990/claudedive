@@ -795,6 +795,7 @@ check(!Utterance.isMute("mute the video") && !Utterance.isStop("stop listening")
 
 await checkSideTalk()
 await firstLookChecks()
+cleanupChecks()
 
 // Optional, uses your Claude plan: the real CLI, through the real socket, clicking a fake screen.
 if CommandLine.arguments.contains("--live") {
@@ -821,12 +822,14 @@ if CommandLine.arguments.contains("--live") {
     let place = scratch.appendingPathComponent("resume")
     let path = scratch.appendingPathComponent("r").path
     var kept: String?
+    var sockets: [ToolSocket] = []
     @MainActor func copy(_ config: AgentConfig) throws -> (Agent, ClaudeCode, FakeDesktop) {
         let desk = FakeDesktop()
         let agent = Agent(config: config, transport: FakeTransport([]), desktop: desk)
         agent.delegate = desk
         let socket = ToolSocket(path: path, server: ToolServer(agent: agent))
         try socket.start()
+        sockets.append(socket)  // a socket that is let go stops serving
         let code = ClaudeCode(executable: ClaudeCode.installed!, socket: socket.path, directory: place,
                               sessionID: kept)
         code.onSession = { kept = $0 }
@@ -837,11 +840,24 @@ if CommandLine.arguments.contains("--live") {
         desk.events.compactMap { if case .note(let text) = $0 { return text }; return nil }.joined(separator: " ")
     }
     let (old, oldCode, oldDesk) = try copy(viaCode)
-    await old.run("Remember this word for later: heron. Reply with just ok, using no tools.")
+    oldDesk.image = redSquare(width: 1366, height: 883, centre: CGPoint(x: 400, y: 300))
+    await old.run("Remember this word for later: heron. Take one screenshot, then reply with just ok.")
     let stopped = Task { await old.run("Take a screenshot, then wait 30 seconds, then take another.") }
     try await Task.sleep(nanoseconds: 9_000_000_000)
     stopped.cancel()
     await stopped.value
+    // Clearing the picture copies must not stop the conversation from resuming.
+    let logs = SessionCleanup.folder(for: place)
+    func pictures() -> Int {
+        (FileManager.default.enumerator(atPath: logs.path)?.allObjects as? [String] ?? [])
+            .filter { $0.hasSuffix(".jpg") || $0.hasSuffix(".png") }.count
+    }
+    let before = pictures()
+    SessionCleanup.run(logs, keeping: [kept ?? ""])
+    print("picture copies: \(before) before clean-up, \(pictures()) after")
+    check(before > 0 && pictures() == 0, "live clean-up finds and removes the copies")
+    check(FileManager.default.fileExists(atPath: logs.appendingPathComponent("\(kept ?? "").jsonl").path),
+          "live clean-up keeps the log")
     oldCode.end()
     var other = viaCode
     other.model = "claude-sonnet-5-6"

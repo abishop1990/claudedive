@@ -129,9 +129,10 @@ it while it works, and close anything you would not want it to see.
 - The bar's history is kept in `~/Library/Application Support/Claudedive/history.json`.
 - In CLI mode, token counts (no content) are kept for 8 days in `usage.jsonl` in the same folder.
 - In CLI mode the CLI saves conversations, screenshots included, under `~/.claude/projects` so they
-  can be resumed. Claude Code is meant to remove old ones (its
-  `cleanupPeriodDays` setting, 30 days by default), but don't count on that, and Claudedive itself
-  never deletes them.
+  can be resumed. Claudedive deletes its earlier
+  conversations there, and the separate picture files, at launch and after each task. The logs of the
+  current conversation and the one before it, screenshots included, stay until newer ones replace
+  them. **Start fresh** doesn't remove the conversation you just left.
 - A restart brings the conversation back but does not continue a half-done task; say "continue".
 - Old screenshots are re-read on every step. In CLI mode, once a conversation passes about 50,000
   tokens the next task starts a new one with a short text recap.
