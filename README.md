@@ -1,8 +1,8 @@
 # Claudedive
 
-A Mac menu bar app for using your computer by asking. Say or type a task and Claude does it with the
-mouse and keyboard, while a bar at the top of the screen shows what it is doing and a coral ring shows
-where.
+A Mac app, in the menu bar and the Dock, for using your computer by asking. Say or type a task and
+Claude does it with the mouse and keyboard, while a bar at the top of the screen shows what it is doing
+and a coral ring shows where.
 
 Not affiliated with or endorsed by Anthropic or OpenAI.
 

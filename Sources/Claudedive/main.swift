@@ -261,8 +261,11 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
 
-        // Accessory apps have no menu bar, but text fields need these for copy and paste.
+        // The first menu is the app's own; the Edit one gives text fields copy and paste.
         let main = NSMenu()
+        let own = NSMenu()
+        own.addItem(withTitle: "Quit Claudedive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        main.addItem(withTitle: "Claudedive", action: nil, keyEquivalent: "").submenu = own
         let edit = NSMenu(title: "Edit")
         for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
                                      ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
@@ -276,6 +279,12 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
     @objc private func showPanel() {
         model.missing = MacDesktop.missingPermissions
         panel.orderFrontRegardless()
+    }
+
+    /// Clicking the Dock icon opens the bar.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showPanel()
+        return false
     }
 
     @objc private func newConversation() {
@@ -614,7 +623,7 @@ final class AppController: NSObject, NSApplicationDelegate, AgentDelegate, OwnUI
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.regular)
 let controller = MainActor.assumeIsolated { AppController() }
 app.delegate = controller
 app.run()
