@@ -52,6 +52,8 @@ final class MacDesktop: Desktop {
     var maxImage = CGSize(width: 1920, height: 1080)
     private let overlay = Overlay()
     private var takeover = Takeover()
+    /// Apps already given time to describe themselves.
+    private var woken: Set<pid_t> = []
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private weak var ui: OwnUI?
     private var displayID = CGMainDisplayID()
@@ -268,7 +270,7 @@ final class MacDesktop: Desktop {
             guard let node = current else { break }
             if (attribute(node, kAXRoleAttribute) as String?) == "AXWebArea",
                let url: URL = attribute(node, "AXURL") {
-                return url.host ?? ""
+                return ["http", "https"].contains(url.scheme) ? url.host ?? "" : ""
             }
             current = element(node, kAXParentAttribute)
         }
@@ -305,16 +307,54 @@ final class MacDesktop: Desktop {
         return false
     }
 
+    /// Electron apps describe their contents only once asked to, and take a couple of seconds to
+    /// start. Other apps turn the request down, and aren't waited for.
+    private func wake(_ pid: pid_t) async {
+        let app = AXUIElementCreateApplication(pid)
+        guard AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success,
+              woken.insert(pid).inserted else { return }
+        for _ in 0..<40 {
+            guard let window = element(app, kAXFocusedWindowAttribute), !exposesContent(window) else { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// False when a window shows nothing but its frame, so that no rule going by labels can work.
+    private func exposesContent(_ window: AXUIElement) -> Bool {
+        let title = element(window, kAXTitleUIElementAttribute)
+        let containers = ["AXGroup", "AXSplitGroup", "AXScrollArea", "AXWebArea", "AXUnknown"]
+        let frameButtons = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
+        var stack: [AXUIElement] = attribute(window, kAXChildrenAttribute) ?? []
+        var seen = 0
+        while let node = stack.popLast(), seen < 2000 {
+            seen += 1
+            if let title, CFEqual(node, title) { continue }
+            let role: String = attribute(node, kAXRoleAttribute) ?? ""
+            let subrole: String = attribute(node, kAXSubroleAttribute) ?? ""
+            if !containers.contains(role) && !frameButtons.contains(subrole) { return true }
+            stack += (attribute(node, kAXChildrenAttribute) as [AXUIElement]?) ?? []
+        }
+        return false
+    }
+
+    /// Puts the real pointer on the target before it is read, so that a control which only appears
+    /// under the pointer is the one judged.
+    private func hover(_ point: CGPoint) async {
+        overlay.show()
+        overlay.glide(to: point, seconds: 0.22 * pace)
+        try? await pause(0.22)
+        // The user may have reached for the Mac, or Stop been pressed, while the ring was on its way.
+        guard !Task.isCancelled, !takeover.isActive(now), !takeover.acted, ui?.holdsDraft != true else { return }
+        mouse(.mouseMoved, at: point)
+        try? await pause(0.2, scaled: false)
+    }
+
     func context(for action: Action) async -> ActionContext {
         var context = ActionContext()
         let front = NSWorkspace.shared.frontmostApplication
         context.appID = front?.bundleIdentifier ?? ""
         context.appName = front?.localizedName ?? ""
-        // Electron apps only describe their contents once asked to.
-        if context.appID == Safety.claudeApp, let pid = front?.processIdentifier {
-            AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid),
-                                         "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        }
+        if let pid = front?.processIdentifier { await wake(pid) }
         readFocus(into: &context)
         if let pid = front?.processIdentifier,
            let window = element(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute) {
@@ -322,12 +362,20 @@ final class MacDesktop: Desktop {
             switch action {
             case .type, .key, .holdKey:
                 if context.webHost == "claude.ai" { context.permissionPrompt = asksPermission(window) }
+                context.unreadable = !exposesContent(window)
             default: break
             }
         }
         if let point = target(of: action) {
             context.hitsOwnUI = ui?.isStatusItem(point) ?? false
             let moved = await ui?.stepAside(for: point) ?? false
+            if case .click(.left, _, .some, _) = action, !context.hitsOwnUI { await hover(point) }
+            // A background window's app may not have been asked yet.
+            var other: pid_t = 0
+            if let first = element(at: point), !isOurs(first), AXUIElementGetPid(first, &other) == .success,
+               other != front?.processIdentifier {
+                await wake(other)
+            }
             var hit = element(at: point)
             if isOurs(hit) {
                 overlay.hide()
@@ -339,6 +387,13 @@ final class MacDesktop: Desktop {
             context.targetLabel = label(hit)
             context.targetRole = controlRole(hit)
             context.webHost = webHost(hit)
+            // With no label to go by, see whether the window shows anything at all. Nothing under the
+            // point at all means the app couldn't be asked.
+            let window = hit.flatMap { node in
+                (attribute(node, kAXRoleAttribute) as String?) == "AXWindow" ? node : element(node, kAXWindowAttribute)
+            }
+            context.unreadable = hit == nil
+                || (context.targetLabel.isEmpty && window.map { !exposesContent($0) } == true)
             // A click on a background window is judged by that app's rules, not the front one's.
             var owner: pid_t = 0
             if let hit, !isOurs(hit), AXUIElementGetPid(hit, &owner) == .success,

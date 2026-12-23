@@ -101,6 +101,55 @@ check(verdict("left_click", click, settings) == "ask", "privacy switch")
 settings.windowTitle = "Appearance"
 check(verdict("left_click", click, settings) == "allow", "appearance switch")
 
+// A terminal inside an editor or a web page is known by its label. VS Code's reads like this.
+func field(_ app: String = "com.microsoft.VSCode", role: String = "AXTextField", label: String = "",
+           host: String = "") -> ActionContext {
+    var c = context(app, focused: label)
+    c.focusedRole = role
+    c.webHost = host
+    return c
+}
+let editorTerminal = field(label: "Terminal 1, zsh Use ⌥F1 for terminal accessibility help")
+check(verdict("key", ["text": "Return"], editorTerminal) == "ask", "editor terminal return")
+check(verdict("type", ["text": "rm -rf x\n"], editorTerminal) == "ask", "editor terminal newline")
+check(verdict("key", ["text": "cmd+v"], editorTerminal) == "ask", "editor terminal paste")
+check(verdict("type", ["text": "a\nb"], field(role: "AXTextArea", label: "main.swift, Editor content")) == "allow", "editor text")
+
+for label in ["Move to Bin", "Move to the Bin", "Confirm", "Invite", "Subscribe", "Book now", "Revoke access"] {
+    check(verdict("left_click", click, context(label: label)) == "ask", label)
+}
+check(verdict("left_click", click, context(label: "Address book")) == "allow", "address book")
+check(verdict("left_click", click, claude(label: "Confirm and delete my account")) == "ask", "long confirm")
+
+check(verdict("key", ["text": "Return"], field("org.whispersystems.signal-desktop", role: "AXTextArea")) == "ask", "Signal return")
+check(verdict("key", ["text": "Return"], field(role: "AXTextArea", host: "www.linkedin.com")) == "ask", "LinkedIn return")
+check(verdict("key", ["text": "Return"], field("com.example.app", role: "AXTextArea", label: "Write a message…")) == "ask",
+      "message box in an unknown app")
+check(verdict("key", ["text": "shift+Return"], field("com.example.app", role: "AXTextArea", label: "Write a message…")) == "allow",
+      "new line in a message box")
+check(verdict("type", ["text": "a\nb"], field("com.example.app", role: "AXTextArea", label: "Message Body")) == "allow", "email body")
+
+let form = field("com.google.Chrome", label: "Email", host: "shop.example.com")
+check(verdict("key", ["text": "Return"], form) == "ask", "web form return")
+check(verdict("type", ["text": "a@b.c\n"], form) == "ask", "web form typed return")
+check(verdict("type", ["text": "a@b.c"], form) == "allow", "web form typing")
+check(verdict("key", ["text": "Return"], field("com.google.Chrome", role: "AXComboBox", label: "Search", host: "www.google.com")) == "allow",
+      "web search")
+
+check(verdict("key", ["text": "BackSpace"], field("com.apple.mail", role: "AXTable")) == "ask", "Mail delete key")
+check(verdict("key", ["text": "Delete"], field("com.apple.mail", role: "AXOutline")) == "ask", "Mail forward delete")
+check(verdict("key", ["text": "BackSpace"], field("com.apple.mail", role: "AXTextField")) == "allow", "rubbing out a subject")
+check(verdict("key", ["text": "BackSpace"], field("com.apple.mail", role: "AXWebArea")) == "allow", "rubbing out a draft")
+
+var blind = context("md.obsidian")
+blind.unreadable = true
+check(verdict("left_click", click, blind) == "ask", "click in an unreadable app")
+check(verdict("type", ["text": "hello"], blind) == "ask", "typing into an unreadable app")
+check(verdict("key", ["text": "Return"], blind) == "ask", "return in an unreadable app")
+check(verdict("key", ["text": "down"], blind) == "allow", "arrows in an unreadable app")
+check(verdict("right_click", click, blind) == "allow", "right click in an unreadable app")
+check(verdict("scroll", ["scroll_direction": "down"], blind) == "allow", "scroll in an unreadable app")
+
 // MARK: Voice
 
 var spoken = Utterance()

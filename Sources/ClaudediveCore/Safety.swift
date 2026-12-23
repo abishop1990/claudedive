@@ -22,6 +22,8 @@ public struct ActionContext: Equatable {
     /// Claude is showing Allow/Deny buttons, so a keystroke could answer them.
     public var permissionPrompt = false
     public var hitsOwnUI = false
+    /// The app shows nothing but its window, so the labels the rules go by aren't there.
+    public var unreadable = false
     public init() {}
 }
 
@@ -35,7 +37,7 @@ public enum Verdict: Equatable {
 /// so an unlabelled control passes; the system prompt covers that case with request_approval.
 public enum Safety {
     private static let riskyWords = try! NSRegularExpression(
-        pattern: #"\b(send|comment|allow|approve|grant|authorize|authorise|trust|bypass|accept edits|delete|erase|remove|empty (the )?(trash|bin)|trash|buy|purchase|pay|place order|order now|submit|publish|post|tweet|transfer|unsubscribe|sign out|log out|format|discard|install|share|merge|deploy)\b"#,
+        pattern: #"\b(send|comment|allow|approve|grant|authorize|authorise|trust|bypass|accept edits|delete|erase|remove|empty (the )?(trash|bin)|trash|move to (the )?bin|buy|purchase|pay|place order|order now|book now|subscribe|confirm|invite|revoke|submit|publish|post|tweet|transfer|unsubscribe|sign out|log out|format|discard|install|share|merge|deploy)\b"#,
         options: .caseInsensitive)
 
     private static let terminals: Set<String> = [
@@ -44,7 +46,8 @@ public enum Safety {
     ]
     private static let chatApps: Set<String> = [
         "com.apple.MobileSMS", "com.tinyspeck.slackmacgap", "com.hnc.Discord",
-        "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "com.microsoft.teams2",
+        "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "com.microsoft.teams2", "com.microsoft.teams",
+        "org.whispersystems.signal-desktop", "com.facebook.archon", "com.facebook.Messenger", "us.zoom.xos",
     ]
     private static let chatTitles = ["slack", "google chat", "whatsapp", "messenger", "discord", "teams"]
     private static let deleteApps: Set<String> = [
@@ -57,7 +60,8 @@ public enum Safety {
     public static let claudeApp = "com.anthropic.claudefordesktop"
     private static let chatHosts: Set<String> = [
         "chat.google.com", "app.slack.com", "web.whatsapp.com", "discord.com", "teams.microsoft.com",
-        "www.messenger.com",
+        "www.messenger.com", "messenger.com", "www.facebook.com", "www.linkedin.com", "www.instagram.com",
+        "x.com", "twitter.com", "messages.google.com", "web.telegram.org",
     ]
     private static let claudeSendLabels: Set<String> = ["send", "send message", "queue", "queue message"]
     private static let harmlessPanes: Set<String> = [
@@ -99,6 +103,23 @@ public enum Safety {
     }
 
     public static func evaluate(_ action: Action, _ context: ActionContext) -> Verdict {
+        let verdict = judge(action, context)
+        guard context.unreadable, verdict == .allow else { return verdict }
+        // Nothing to go by, so anything that could press a button or fill in a field is asked about.
+        let what: String
+        switch action {
+        case .click(.left, _, _, _), .mouseUp: what = "Click"
+        case .drag: what = "Drag"
+        case .type: what = "Type"
+        case .key(let combo, _), .holdKey(let combo, _):
+            guard ["return", "kp_enter", "space", "backspace", "delete"].contains(combo.name) else { return verdict }
+            what = "Press \(combo.name)"
+        default: return verdict
+        }
+        return .ask("\(what) in \(context.appName.isEmpty ? "the front app" : context.appName), which Claudedive can’t read")
+    }
+
+    private static func judge(_ action: Action, _ context: ActionContext) -> Verdict {
         if context.hitsOwnUI { return .block("That is Claudedive's own control. You may not operate it.") }
         switch action {
         case .key(let combo, _), .holdKey(let combo, _):
@@ -111,15 +132,24 @@ public enum Safety {
 
         let claude = context.webHost == "claude.ai"
         let composer = isClaudeComposer(context)
+        let focused = context.focusedLabel.lowercased()
+        let inTextBox = textRoles.contains(context.focusedRole)
+        // Editors and web IDEs have terminals of their own, known only by what the box is called.
         let isTerminal = terminals.contains(context.appID)
-            || (claude && context.focusedLabel.lowercased().contains("terminal"))
+            || ((claude || inTextBox) && focused.contains("terminal"))
+        // A box for messages in an app or site we don't list. An email's body takes Return as a new line.
+        let messageBox = inTextBox && !composer && !focused.contains("body")
+            && focused.range(of: #"\b(message|reply|chat)\b"#, options: .regularExpression) != nil
+        // Return in a one-line field on a web page sends the form it is in.
+        let submitsForm = !claude && !context.webHost.isEmpty && !focused.contains("search")
+            && ["AXTextField", "AXComboBox"].contains(context.focusedRole)
         let title = context.windowTitle.lowercased()
         // Messages to Claude go without asking. Anywhere else that Return reaches a person or a shell,
         // including a Claude app page we can't identify, it asks.
         let returnSends = claude
             ? context.focusedRole == "AXTextArea" && !composer
             : isTerminal || context.appID == claudeApp || chatApps.contains(context.appID)
-                || chatHosts.contains(context.webHost) || chatTitles.contains { title.contains($0) }
+                || chatHosts.contains(context.webHost) || chatTitles.contains { title.contains($0) } || messageBox
         let app = context.appName.isEmpty ? "the front app" : context.appName
 
         if claude && context.permissionPrompt {
@@ -171,6 +201,9 @@ public enum Safety {
             if text.contains(where: \.isNewline), let button = returnPresses(context) {
                 return .ask("Type a Return that activates “\(button)” in \(app)")
             }
+            if text.contains(where: \.isNewline) && submitsForm {
+                return .ask("Type a Return in \(app), which may submit a form")
+            }
         case .key(let combo, _), .holdKey(let combo, _):
             if context.focusedIsSecure && !["tab", "escape", "esc"].contains(combo.name) {
                 return .block("A password field is focused. Ask the user to type it themselves.")
@@ -194,6 +227,15 @@ public enum Safety {
             }
             if submits, let button = returnPresses(context) {
                 return .ask("Press Return, which activates “\(button)” in \(app)")
+            }
+            if submits && submitsForm && !mods.contains(.shift) {
+                return .ask("Press Return in \(app), which may submit a form")
+            }
+            // In a list, plain Delete bins what is selected. In a box or a draft it rubs out.
+            if ["backspace", "delete"].contains(combo.name) && !mods.contains(.command)
+                && deleteApps.contains(context.appID) && context.appID != "com.apple.finder"
+                && !inTextBox && context.focusedRole != "AXWebArea" {
+                return .ask("Delete items in \(app)")
             }
             if (submits || combo.name == "space") && isRisky(context.focusedLabel) {
                 return .ask("Activate “\(context.focusedLabel)” in \(app)")
